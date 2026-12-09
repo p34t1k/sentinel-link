@@ -3,6 +3,8 @@
 A standalone phone↔laptop link: a Linux desktop companion app plus an Android link app,
 with no dependency on any AI/assistant backend.
 
+GitHub: https://github.com/p34t1k/sentinel-link
+
 ## Layout
 
 - `phone/` — the Linux desktop companion app: calls (answer/decline/reroute to laptop),
