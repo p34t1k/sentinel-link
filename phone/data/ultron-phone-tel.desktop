@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ultron Link (call from the phone)
+Comment=Opens tel: links in the Ultron Link dialer (does not dial until you press CALL)
+Exec=ultron-phone %u
+NoDisplay=true
+MimeType=x-scheme-handler/tel;x-scheme-handler/callto;
+Icon=ultron-phone

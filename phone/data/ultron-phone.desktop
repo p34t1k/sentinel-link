@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ultron Link
+Comment=Dialer, messages, files and lock-screen security for your phone
+Exec=ultron-phone
+Icon=ultron-phone
+Categories=Network;Telephony;
+NoDisplay=true

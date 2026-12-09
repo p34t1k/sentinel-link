@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Move a phone call to the laptop on demand (like Windows Phone Link). Default: calls stay on the phone.
+#   call-to-laptop take     connect the phone's hands-free profile -> bt-call-relay wires mic+speaker/earbuds
+#   call-to-laptop release  disconnect it again (call audio returns to the phone)
+#   call-to-laptop watch    watch KDE Connect incoming-call notifications, offer a "Take on laptop" button
+PH=/org/bluez/hci0/dev_44_4A_4C_9F_A0_10; HF=0000111f-0000-1000-8000-00805f9b34fb; UP="bluez_output.44_4A_4C_9F_A0_10.1"
+EV="$HOME/.local/state/ultronlink/events.log"; mkdir -p "$(dirname "$EV")"; ev(){ echo "$(date +%s.%N | cut -c1-14) $*" >> "$EV"; }
+say(){ notify-send -a "Call to laptop" -i call-start "$1" "${2:-}" 2>/dev/null; echo "$*"; }
+call_active(){ pw-link -i 2>/dev/null | grep -q "${UP}:input"; }
+case "${1:-}" in
+take)
+  ev take-start
+  ok=0; for i in 1 2 3 4; do busctl --system call org.bluez $PH org.bluez.Device1 ConnectProfile s $HF >/dev/null 2>&1 && { ok=1; break; }; sleep 2; done
+  ev "take-hfp ok=$ok"
+  [ $ok = 1 ] || { say "Could not connect call audio" "Check phone Bluetooth: RedQueeN -> Call audio ON"; exit 1; }
+  pkill -f ultron-call-ui 2>/dev/null
+  say "Call on laptop" "Hands-free connected; if the call stays on the phone, tap Bluetooth on its call screen"
+  systemd-run --user --quiet --unit=call-autorelease --collect "$0" autorelease 2>/dev/null ;;
+autorelease)  # after the call ends (uplink node gone), drop the profile so the next call stays on the phone
+  for i in $(seq 1 45); do call_active && break; sleep 2; done      # wait up to 90 s for the call audio to start
+  while call_active; do sleep 2; done; sleep 3
+  "$0" release ;;
+answer)  ev answer-start
+  # accept the ringing call on the phone through UltronLink (call audio is already pulled to the laptop by take)
+  python3 -I -c '
+import sys,os; sys.path.insert(0,os.path.expanduser("~/src/ultron-phone"))
+import ultronlink_client as u
+c=u.Client.from_config(os.environ.get("ULTRONLINK_CONF") or None)
+if not c: print("no UltronLink token"); sys.exit(2)
+try: ok=c.answer()
+except Exception as e: print("answer failed:", e); sys.exit(1)
+print("answered" if ok else "phone did not accept"); sys.exit(0 if ok else 1)'; rc=$?; ev "answer-done rc=$rc"; [ $rc = 0 ] || say "Could not answer from the laptop" "Answer on the phone; audio is on the laptop" ;;
+release) ev release; busctl --system call org.bluez $PH org.bluez.Device1 DisconnectProfile s $HF >/dev/null 2>&1; say "Call audio back on phone" ;;
+watch)
+  dbus-monitor --session "interface='org.freedesktop.Notifications',member='Notify'" 2>/dev/null | python3 -u -c '
+import sys,re,subprocess,os
+buf=[]
+for line in sys.stdin:
+    if "member=Notify" in line:
+        buf=[]; continue
+    m=re.match(r"\s+string \"(.*)\"$", line)
+    if m: buf.append(m.group(1))
+    if len(buf)>=4:   # app_name, icon, summary, body
+        app,_,summ,body=buf[0],buf[1],buf[2],buf[3]; buf=[]
+        if "kde" in app.lower() and "connect" in app.lower() and re.search(r"incoming call|ringing|calling", summ+" "+body, re.I):
+            desc=summ+" "+body
+            try:
+                sys.path.insert(0,sys.argv[2]); import uphone_core; desc=uphone_core.caller_label(summ,body)
+            except Exception: pass
+            subprocess.Popen([os.path.expanduser("~/.local/bin/ultron-call-flow"), desc, summ+" "+body])
+' "$0" "$HOME/src/ultron-phone" ;;
+*) echo "usage: call-to-laptop take|release|watch"; exit 2 ;;
+esac

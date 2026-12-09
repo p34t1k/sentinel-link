@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""call-trace begin   - started by call-to-laptop watch when a phone call rings.
+Records a numbers-only timeline (call states, take/answer events, audio routing, echo levels in dBFS) - never audio, numbers or names.
+If the call was taken on the laptop it starts a one-shot Claude analysis (account A, Read/Write only) that writes
+~/src/ultron-phone/calltests/<time>-report.md and shows a notification."""
+import fcntl, json, math, os, re, subprocess, sys, time, pathlib, shlex
+H = pathlib.Path.home(); ST = H / ".local/state/ultronlink"; CALLS = ST / "calls"; REP = H / "src/ultron-phone/calltests"
+for d in (ST, CALLS, REP): d.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(H / "src/ultron-phone"))
+MIC = "alsa_input.pci-0000_80_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source"; PHONE = "44_4A_4C_9F_A0_10"
+EXPECT_EC = "ec_call_spk"
+
+def sh(c, t=6):
+    try: return subprocess.run(c, shell=True, capture_output=True, text=True, timeout=t).stdout.strip()
+    except Exception: return ""
+
+def rms_db(target):
+    try:
+        r = subprocess.run(["timeout", "1.3", "pw-record", "--target", target, "--rate", "16000", "--channels", "1", "--format", "s16", "-"], capture_output=True, timeout=5).stdout
+    except Exception: return None
+    import array; a = array.array("h"); a.frombytes(r[: len(r) // 2 * 2])
+    if len(a) < 800: return None
+    return round(20 * math.log10(max(1e-9, math.sqrt(sum(x * x for x in a) / len(a)) / 32768.0)), 1)
+
+def stream_sink():
+    si = sh("pactl list sink-inputs | awk '/Sink Input #/{id=$3} /node.name = \"bluez_input." + PHONE + "/{print id}' | tr -d '#' | head -n1")
+    if not si: return None
+    idx = sh(f"pactl list sink-inputs | awk '/Sink Input #{si}$/{{f=1}} f&&/Sink:/{{print $2; exit}}'")
+    return sh(f"pactl list short sinks | awk '$1==\"{idx}\"{{print $2}}'") or None
+
+def main():
+    lock = open(ST / "trace.lock", "w")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return                       # a trace is already running
+    import ultronlink_client as u
+    c = u.Client.from_config(os.environ.get("ULTRONLINK_CONF") or None)
+    if not c: return
+    t0 = time.time(); stamp = time.strftime("%Y%m%d-%H%M%S"); T = {"started": stamp, "states": [], "samples": [], "events": [], "synthetic": bool(os.environ.get("ULTRONLINK_CONF"))}
+    last = None; saw_ring = False; saw_off = False; taken = False; nextsample = 0; end_idle = 0
+    while time.time() - t0 < 3 * 3600:
+        try: s = c.status().get("call")
+        except Exception: s = "unreachable"
+        now = round(time.time() - t0, 1)
+        if s != last: T["states"].append([now, s]); last = s
+        saw_ring |= s == "ringing"; saw_off |= s == "offhook"
+        if not saw_ring and now > 25: return                  # false trigger (some other notification)
+        ev = sh(f"awk '$1>={t0}' {ST}/events.log 2>/dev/null")
+        taken = "take-hfp ok=1" in ev
+        if s == "offhook" and taken and now >= nextsample:
+            nextsample = now + (1.5 if len(T["samples"]) < 4 else 6)
+            T["samples"].append({"t": now, "downlink_sink": stream_sink(), "ec_mic_node": int(sh("pw-link -o | grep -c '^ec_call_mic:'") or 0),
+                                 "uplink_ports": int(sh(f"pw-link -i | grep -c 'bluez_output.{PHONE}'") or 0), "raw_mic_dbfs": rms_db(MIC), "ec_mic_dbfs": rms_db("ec_call_mic")})
+        if s == "idle" and (saw_ring or saw_off):
+            end_idle += 1
+            if end_idle >= 4: break
+        else: end_idle = 0
+        time.sleep(0.5)
+    T["events"] = [[round(float(l.split()[0]) - t0, 1)] + l.split()[1:] for l in ev.splitlines() if l.strip()]
+    T["relay_log"] = [re.sub(r"^.*?\[bt-call-relay\] ", "", l) for l in sh(f"journalctl --user -u bt-call-relay --since @{int(t0)} --no-pager -o cat").splitlines()][-40:]
+    st = dict((s, t) for t, s in T["states"] if s not in T.get("_x", {}))
+    ring = next((t for t, s in T["states"] if s == "ringing"), None); off = next((t for t, s in T["states"] if s == "offhook"), None)
+    ans = next((e[0] for e in T["events"] if e[1] == "answer-start"), None); take = next((e[0] for e in T["events"] if e[1] == "take-start"), None)
+    T["summary"] = {"ring_to_take_start_s": None if ring is None or take is None else round(take - ring, 1), "answer_start_to_offhook_s": None if ans is None or off is None else round(off - ans, 1),
+                    "offhook_duration_s": None if off is None else round(T["states"][-1][0] - off, 1), "taken_on_laptop": taken, "reached_offhook": saw_off,
+                    "audio_routed": any((x["uplink_ports"] or 0) > 0 and x["downlink_sink"] for x in T["samples"]), "released": any(e[1] == "release" for e in T["events"])}
+    tf = CALLS / f"{stamp}.json"; tf.write_text(json.dumps(T, indent=1)); os.chmod(tf, 0o600)
+    if not (taken and saw_off) or os.environ.get("CALLTRACE_NO_ANALYZE"): return
+    wk = sh("python3 ~/Scripts/claude-usage.py 2>/dev/null | python3 -c 'import sys,json;print(int(json.load(sys.stdin)[\"accounts\"][\"A\"][\"weekly\"][\"pct\"]))'")
+    if wk.isdigit() and int(wk) >= 85: return              # protect the weekly quota
+    report = REP / f"{stamp}-report.md"
+    prompt = (f"You are analysing ONE genuine phone call that the user took on their laptop via UltronLink. Read the trace {tf} (JSON: call states over time, take/answer events, "
+              "audio-routing samples (dense for the first seconds, then every 6 s); summary.audio_routed is the honest success flag, taken_on_laptop only says the take command ran with raw-mic and echo-cancelled-mic levels in dBFS, bt-call-relay log) and ~/src/ultron-phone/calltests/README.md if it exists. "
+              f"Write a SHORT report to {report} with PASS/FAIL/UNKNOWN for: (1) ringing detected, (2) answer from laptop worked and latency (answer_start_to_offhook_s), (3) call audio landed on the laptop "
+              "(downlink_sink == ec_call_spk or earbuds, uplink_ports>0), (4) echo: ec_mic vs raw_mic dBFS during the call and any echo-guard lines, (5) release back to phone after the call, (6) anything odd. "
+              "End with concrete fixes ranked by importance. Do not modify any other file. Do not ask questions.")
+    inner = (f"unset CLAUDE_CONFIG_DIR; cd {shlex.quote(str(H / 'src/ultron-phone'))}; claude -p {shlex.quote(prompt)} --permission-mode acceptEdits --allowedTools Read Write "
+             f"--add-dir {shlex.quote(str(H / 'src/ultron-phone'))} --add-dir {shlex.quote(str(ST))} --output-format text > {shlex.quote(str(CALLS / (stamp + '.analysis.log')))} 2>&1; "
+             f"notify-send -a 'Call test' 'Call analysed' 'Report: {report}'")
+    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit=call-analysis-{stamp}", "bash", "-c", inner])
+
+if len(sys.argv) > 1 and sys.argv[1] == "begin": main()
+else: print("usage: call-trace begin")

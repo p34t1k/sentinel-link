@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=UltronLink URL handler
+Exec=ultron-phone %u
+NoDisplay=true
+MimeType=x-scheme-handler/ultronphone;
+Icon=ultron-phone

@@ -1,0 +1,12 @@
+[Unit]
+Description=Relay iQOO Bluetooth HFP calls through the laptop (downlink+uplink)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/bt-call-relay.py
+RestartSec=2
+Restart=always
+
+[Install]
+WantedBy=default.target

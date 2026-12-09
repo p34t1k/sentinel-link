@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Prints the KDE Connect id of the phone Sentinel talks to (from ~/.config/ultron-phone/ultronlink.json, set by first-run setup).
+# Scripts use this instead of a hardcoded id, so re-pairing / a new phone never silently breaks them again.
+python3 -c 'import json,os
+try: print(json.load(open(os.path.expanduser("~/.config/ultron-phone/ultronlink.json"))).get("device") or "")
+except Exception: print("")'

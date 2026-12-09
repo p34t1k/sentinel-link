@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Opens a small window showing the phone camera (the virtual webcam). Close it before using the camera in Meet/OBS/the browser:
+# an open preview holds the device and other apps then get "Device or resource busy".
+DEV="${1:-/dev/video10}"
+exec ffplay -loglevel error -f v4l2 -window_title "Phone camera preview (SentinelPhoneCam)" "$DEV"

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Phone storage as a folder: mounts the phone through KDE Connect (SFTP, no ADB), links it at ~/Phone and opens it in Dolphin.
+# The mount only exists while the phone is reachable; a dead link makes file managers wait, so mounting is done here with time limits.
+DEV=$(python3 - <<'PY'
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/src/sentinel-phone"))
+import uphone_core as C; print(C.DEV)
+PY
+)
+P=/modules/kdeconnect/devices/$DEV/sftp; I=org.kde.kdeconnect.device.sftp
+timeout 25 busctl --user call org.kde.kdeconnect "$P" $I mountAndWait >/dev/null 2>&1 || { notify-send -a SentinelLink "Phone storage" "Could not mount the phone (is it reachable and is Files sharing on?)"; exit 1; }
+MP=$(busctl --user call org.kde.kdeconnect "$P" $I mountPoint 2>/dev/null | sed -E 's/^s "(.*)"$/\1/')
+[ -d "$MP" ] || { notify-send -a SentinelLink "Phone storage" "Mount point not ready"; exit 1; }
+TARGET="$MP/storage/emulated/0"; [ -d "$TARGET" ] || TARGET="$MP"
+ln -sfn "$TARGET" "$HOME/Phone"
+[ "$1" = "--no-open" ] || exec dolphin "$HOME/Phone"

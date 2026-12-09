@@ -1,0 +1,9 @@
+[Unit]
+Description=Offer "Take call on laptop" on incoming-call notifications
+After=graphical-session.target
+[Service]
+ExecStart=%h/.local/bin/call-to-laptop watch
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=graphical-session.target

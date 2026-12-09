@@ -1,0 +1,37 @@
+#!/usr/bin/python3
+"""sentinel-share-watch: when the PHONE starts sharing its screen (Share screen in the Sentinel app or the Quick Settings tile), open the
+laptop viewer window automatically: nothing to approve on the laptop. Same for the camera: the bridge to SentinelPhoneCam starts by itself
+(if the virtual camera device exists). The viewer closes itself when the phone stops sharing. A window you closed yourself is not reopened
+until the phone starts a NEW share. Runs as the user service sentinel-share-watch."""
+import os, subprocess, sys, time
+HERE = os.path.dirname(os.path.realpath(__file__)); sys.path.insert(0, HERE)
+import sentinellink_client as U
+import uphone_extras as X
+
+def running(pat):
+    return subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode == 0
+
+def notify(t, b=""):
+    try: subprocess.Popen(["notify-send", "-a", "Sentinel", "-i", "camera-web", t, b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError: pass
+
+def main():
+    prev = {"screen": False, "camera": False}; warned_cam = False; fails = 0
+    while True:
+        try:
+            cl = U.Client.from_config()
+            m = cl.media() if cl else None
+        except Exception: m = None
+        if m is None:
+            fails += 1; time.sleep(min(10, 2 + fails)); continue
+        fails = 0
+        if m["screen"] and not prev["screen"] and not running(r"python.*sentinel-phone-screen"):
+            subprocess.Popen([os.path.join(HERE, "sentinel-phone-screen")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if m["camera"] and not prev["camera"] and not running(r"python.*sentinel-phone-camera"):
+            dev = X.v4l2_device()
+            if dev: subprocess.Popen([os.path.join(HERE, "sentinel-phone-camera"), dev, "front", "--attach"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            elif not warned_cam: warned_cam = True; notify("Phone camera is on", "No virtual camera device. Run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=SentinelPhoneCam video_nr=10")
+        prev = {"screen": m["screen"], "camera": m["camera"]}
+        time.sleep(2)
+
+if __name__ == "__main__": main()

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Route the phone's media audio (music/video) to the laptop speakers on demand.
+# The phone only advertises Audio Source (A2DP sink role on OUR side), so this is one-way:
+# phone -> laptop only. Independent of call audio (see call-to-laptop): different BT profile.
+#   media-to-laptop take     connect A2DP (phone as source) and make it the default laptop sink
+#   media-to-laptop release  disconnect A2DP; audio plays on the phone again
+#   media-to-laptop status   "on" or "off" (best-effort, for the app button state)
+set -u
+PH=/org/bluez/hci0/dev_44_4A_4C_9F_A0_10
+A2DP=0000110a-0000-1000-8000-00805f9b34fb
+MAC=44_4A_4C_9F_A0_10
+STATE="$HOME/.local/state/media-to-laptop.prev-sink"
+say(){ notify-send -a "Phone audio" -i audio-speakers "$1" "${2:-}" 2>/dev/null; echo "$*"; }
+
+sink_name(){ pactl list sinks short 2>/dev/null | awk '{print $2}' | grep "^bluez_output.${MAC}" | head -1; }
+
+case "${1:-}" in
+take)
+  ok=0; for i in 1 2 3; do busctl --system call org.bluez "$PH" org.bluez.Device1 ConnectProfile s "$A2DP" >/dev/null 2>&1 && { ok=1; break; }; sleep 2; done
+  [ $ok = 1 ] || { say "Could not connect phone audio" "Check phone Bluetooth: RedQueeN -> Media audio ON"; exit 1; }
+  sink=""; for i in $(seq 1 10); do sink=$(sink_name); [ -n "$sink" ] && break; sleep 1; done
+  [ -n "$sink" ] || { say "Connected, but no audio sink appeared" "Try again in a few seconds"; exit 1; }
+  mkdir -p "$(dirname "$STATE")"
+  pactl get-default-sink > "$STATE" 2>/dev/null
+  pactl set-default-sink "$sink" && say "Phone audio on laptop" || say "Could not switch default output"
+  ;;
+release)
+  if [ -f "$STATE" ]; then prev=$(cat "$STATE"); [ -n "$prev" ] && pactl set-default-sink "$prev" >/dev/null 2>&1; rm -f "$STATE"; fi
+  busctl --system call org.bluez "$PH" org.bluez.Device1 DisconnectProfile s "$A2DP" >/dev/null 2>&1
+  say "Phone audio back on phone"
+  ;;
+status)
+  if [ -n "$(sink_name)" ] && [ "$(pactl get-default-sink 2>/dev/null)" = "$(sink_name)" ]; then echo on; else echo off; fi
+  ;;
+*) echo "usage: media-to-laptop take|release|status"; exit 2 ;;
+esac

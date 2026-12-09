@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""sentinel-locate: phone | lost on|off | laptop | push | trail   (live anti-theft location over the Sentinel secure link)"""
+import os, sys, json
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sentinellink_client as u, uphone_locate as L
+def main(a):
+    cmd = a[0] if a else "phone"
+    if cmd == "laptop":
+        f = L.laptop_fix(); print(json.dumps(f) if f else "no fix (offline?)"); return 0 if f else 1
+    c = u.Client.from_config()
+    if c is None: print("Sentinel is not configured"); return 2
+    if cmd == "phone":
+        r = c.location(); f = r.get("fix")
+        if not f: print("no fix yet (asked the phone to start GPS; retry in ~10 s)"); return 1
+        print("%.6f, %.6f  +-%dm  %s  %s  battery %s%%  lost-mode %s\n%s" % (f["lat"], f["lon"], f["acc"], f["prov"], L.age_text(r.get("age_s")), r.get("battery"), "ON" if r.get("lost") else "off", L.map_url(f["lat"], f["lon"]))); return 0
+    if cmd == "lost" and len(a) > 1 and a[1] in ("on", "off"): print(c.set_lost(a[1] == "on")); return 0
+    if cmd == "push":
+        f = L.laptop_fix()
+        if not f: print("no laptop fix"); return 1
+        print(c.push_peer_location(f["lat"], f["lon"], f["acc"], f["src"])); return 0
+    if cmd == "trail": print(len(c.trail(0)), "points"); return 0
+    print(__doc__); return 2
+sys.exit(main(sys.argv[1:]))

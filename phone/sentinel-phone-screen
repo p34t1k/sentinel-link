@@ -1,0 +1,267 @@
+#!/usr/bin/python3
+"""sentinel-phone-screen: phone screen on the laptop (hardware H.264 from the Sentinel app over the tailnet, decoded by ffmpeg) with
+mouse control (click = tap, drag = swipe, wheel = scroll, buttons = Back/Home/Recents/Lock). NO ADB.
+The phone asks for Android's own screen-capture consent: tap its notification, press Start now. Closing the window stops the capture.
+Control needs the "Sentinel control" accessibility service, which you switch on once in the phone's settings."""
+import os, queue, subprocess, sys, threading, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import sentinellink_client as U
+from PyQt6.QtCore import Qt, QObject, pyqtSignal, QRectF
+from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+# Measured against the real phone: default threading + constant-frame-rate duplication added ~200 ms; -threads 1 + passthrough ~80 ms.
+# KDE Connect remote-keyboard special keys (same route as the Plasma widget's "Remote Keyboard" box, which is verified to work)
+SPECIAL = {Qt.Key.Key_Backspace: 1, Qt.Key.Key_Tab: 2, Qt.Key.Key_Left: 4, Qt.Key.Key_Up: 5, Qt.Key.Key_Right: 6, Qt.Key.Key_Down: 7,
+           Qt.Key.Key_PageUp: 8, Qt.Key.Key_PageDown: 9, Qt.Key.Key_Home: 10, Qt.Key.Key_End: 11, Qt.Key.Key_Return: 12, Qt.Key.Key_Enter: 12, Qt.Key.Key_Delete: 13}
+
+
+def kc_key(dev, key="", special=0):
+    """one key press to the phone through KDE Connect's remotekeyboard D-Bus interface (busctl: no Python D-Bus binding needed)"""
+    base = ["busctl", "--user", "call", "org.kde.kdeconnect", "/modules/kdeconnect/devices/%s/remotekeyboard" % dev, "org.kde.kdeconnect.device.remotekeyboard", "sendKeyPress"]
+    cmd = base + (["si", key, str(special)] if special else ["s", key])
+    return subprocess.run(cmd, capture_output=True, timeout=6).returncode == 0
+
+
+FFMPEG = ["ffmpeg", "-loglevel", "error", "-flags", "low_delay", "-probesize", "20000", "-analyzeduration", "100000", "-threads", "1",
+          "-f", "h264", "-i", "pipe:0", "-an", "-fps_mode", "passthrough", "-vf", "format=yuvj420p", "-f", "image2pipe", "-c:v", "mjpeg", "-threads", "1", "-q:v", "5", "pipe:1"]
+
+
+class Bridge(QObject):
+    closeme = pyqtSignal()
+    tick = pyqtSignal()
+    text = pyqtSignal(str)
+    note = pyqtSignal(str)
+
+
+class Screen(QWidget):
+    """paints the latest frame and turns mouse input into taps / swipes"""
+    def __init__(self, send):
+        super().__init__(); self.setMinimumSize(240, 400); self.send = send
+        self.img = None; self.msg = "Starting..."; self.press = None
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.fillRect(self.rect(), Qt.GlobalColor.black)
+        if self.img is None or self.img.isNull():
+            p.setPen(Qt.GlobalColor.cyan); p.drawText(self.rect().adjusted(20, 20, -20, -20), int(Qt.AlignmentFlag.AlignCenter) | int(Qt.TextFlag.TextWordWrap), self.msg); return
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform); p.drawImage(self.frame_rect(), self.img)
+
+    def frame_rect(self):
+        iw, ih = self.img.width(), self.img.height(); s = min(self.width() / iw, self.height() / ih)
+        w, h = iw * s, ih * s; return QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+
+    def norm(self, pos):
+        if self.img is None: return None
+        r = self.frame_rect()
+        if not r.contains(pos.x(), pos.y()): return None
+        return (pos.x() - r.x()) / r.width(), (pos.y() - r.y()) / r.height()
+
+    def mousePressEvent(self, e):
+        n = self.norm(e.position()); self.press = (n, time.time(), e.position()) if n else None
+
+    def mouseReleaseEvent(self, e):
+        if not self.press: return
+        n0, t0, p0 = self.press; self.press = None; n1 = self.norm(e.position()) or n0
+        dt = time.time() - t0; moved = abs(e.position().x() - p0.x()) + abs(e.position().y() - p0.y())
+        if moved < 12: self.send({"t": "tap", "x": n0[0], "y": n0[1], "ms": 700 if dt > 0.5 else 40})
+        else: self.send({"t": "swipe", "x1": n0[0], "y1": n0[1], "x2": n1[0], "y2": n1[1], "ms": int(max(120, min(dt * 1000, 2500)))})
+
+    def wheelEvent(self, e):
+        n = self.norm(e.position())
+        if not n: return
+        d = 0.22 if e.angleDelta().y() > 0 else -0.22      # wheel up = see earlier content = finger moves down
+        self.send({"t": "swipe", "x1": n[0], "y1": n[1], "x2": n[0], "y2": max(0.05, min(0.95, n[1] + d)), "ms": 220})
+
+    def keyPressEvent(self, e):
+        """typing goes to the phone's focused text field through Sentinel (no KDE Connect keyboard, no ADB)"""
+        t, k, mod = e.text(), e.key(), e.modifiers()
+        ctrl = bool(mod & Qt.KeyboardModifier.ControlModifier)
+        if ctrl and k == Qt.Key.Key_V:
+            clip = QApplication.clipboard().text()
+            if clip: self.send({"t": "text", "s": clip[:500]})
+        elif k in SPECIAL: self.send({"t": "special", "n": SPECIAL[k]})
+        elif k == Qt.Key.Key_Escape: self.send({"t": "key", "k": "back"})
+        elif t and t.isprintable() and not (mod & Qt.KeyboardModifier.AltModifier) and not ctrl: self.send({"t": "text", "s": t})
+
+
+def decode_pipeline(cl, state, br):
+    """phone H.264 -> ffmpeg -> JPEG frames; keeps only the latest frame so a slow GUI never adds lag"""
+    conn, resp = cl.open_h264()
+    ff = subprocess.Popen(FFMPEG, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    state["ff"] = ff
+
+    def feed():
+        try:
+            while not state["stop"].is_set():
+                chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                if not chunk: break
+                rec = state.get("rec")
+                if rec is not None:
+                    try: rec.stdin.write(chunk)
+                    except (OSError, ValueError): state["rec"] = None
+                ff.stdin.write(chunk); ff.stdin.flush()
+        except (OSError, ValueError): pass
+        finally:
+            try: ff.stdin.close()
+            except Exception: pass
+    threading.Thread(target=feed, daemon=True).start()
+    buf = b""
+    try:
+        while not state["stop"].is_set():
+            d = os.read(ff.stdout.fileno(), 262144)
+            if not d: break
+            frames, buf = U.split_jpegs(buf + d)
+            if frames:
+                img = QImage.fromData(frames[-1])      # decoded off the GUI thread; only the newest frame is kept
+                if not img.isNull():
+                    state["latest"] = img
+                    if not state["pending"]: state["pending"] = True; br.tick.emit()
+    finally:
+        try: conn.close()
+        except Exception: pass
+        if ff.poll() is None: ff.kill()
+
+
+def rec_start(state, br):
+    d = os.path.expanduser("~/Videos/Phone"); os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, time.strftime("phone-screen-%Y%m%d-%H%M%S.mp4"))
+    try:
+        state["rec"] = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-y", "-use_wallclock_as_timestamps", "1", "-f", "h264", "-i", "pipe:0", "-c", "copy", "-movflags", "+faststart", out],
+                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        state["rec_path"] = out; br.note.emit("RECORDING to " + out.replace(os.path.expanduser("~"), "~"))
+    except OSError as e: br.note.emit("Could not start recording: %s" % e)
+
+
+def rec_stop(state, br):
+    r = state.pop("rec", None); state["rec"] = None
+    if r is None: return
+    try: r.stdin.close(); r.wait(timeout=10)
+    except Exception: pass
+    br.note.emit("Saved " + str(state.get("rec_path", "")).replace(os.path.expanduser("~"), "~"))
+
+
+def mjpeg_pipeline(cl, state, br):
+    conn, resp = cl.open_stream("screen")
+    try:
+        for jpg, _meta in U.frames(resp):
+            if state["stop"].is_set(): break
+            img = QImage.fromData(jpg)
+            if not img.isNull():
+                state["latest"] = img
+                if not state["pending"]: state["pending"] = True; br.tick.emit()
+    finally: conn.close()
+
+
+def reader(cl, br, state):
+    try:
+        info = {}
+        try: info = cl.media()
+        except U.SentinelLinkError: pass
+        if not info.get("screen"):                 # laptop-initiated: ask the phone (it shows a notification to approve there)
+            br.text.emit("On the phone: tap the notification, then press Start now...")
+            try: cl.start_media("screen")
+            except U.SentinelLinkError as e: br.text.emit("Could not reach the phone: %s" % e.code); return
+            t0 = time.time()
+            while not state["stop"].is_set() and time.time() - t0 < 300:
+                try:
+                    info = cl.media()
+                    if info["screen"]: break
+                except U.SentinelLinkError: pass
+                time.sleep(0.8)
+            else:
+                if not state["stop"].is_set(): br.text.emit("Not started on the phone (timed out)."); return
+        if state["stop"].is_set(): return
+        state["h264"] = bool(info.get("h264"))
+        br.note.emit("control on" if info.get("control") else "view only: turn on 'SentinelLink control' in the phone's accessibility settings (press a control once for a reminder)")
+        misses = 0
+        while not state["stop"].is_set():
+            try:
+                (decode_pipeline if info.get("h264") else mjpeg_pipeline)(cl, state, br)
+            except U.SentinelLinkError as e:
+                if e.code != "not_started": br.text.emit("Stream ended (%s)." % e.code)
+            except OSError: pass
+            if state["stop"].is_set(): break
+            try: live = cl.media().get("screen")
+            except U.SentinelLinkError: live = None
+            if live is False:                      # the phone stopped sharing: close this window
+                state["phone_stopped"] = True; br.closeme.emit(); return
+            misses += 1
+            if misses > 6: br.text.emit("Lost the phone. Close this window and try again."); return
+            br.text.emit("Stream interrupted, reconnecting..."); time.sleep(1.5)
+    except Exception as e: br.text.emit("Error: %r" % (e,))
+
+
+def sender(cl, q, br, stop):
+    """mouse/keys -> phone, off the GUI thread"""
+    while not stop.is_set():
+        try: ev = q.get(timeout=0.5)
+        except queue.Empty: continue
+        try:
+            if ev["t"] in ("text", "special"):
+                import uphone_core as C
+                ok = all(kc_key(C.DEV, ch) for ch in ev["s"]) if ev["t"] == "text" else kc_key(C.DEV, "", ev["n"])
+                if not ok: br.note.emit("Typing failed: tap a text field on the phone first, and check KDE Connect is connected")
+                continue
+            r = cl.input(**ev)
+            if r == "needs_accessibility": br.note.emit("Enable 'Sentinel control' (tap the notification on the phone, turn it on) to control the phone from here")
+            elif r is False: br.note.emit("The phone ignored that input")
+        except Exception as e: br.note.emit("Input failed: %s" % getattr(e, "code", type(e).__name__))
+
+
+def main():
+    cl = U.Client.from_config()
+    if not cl: print("SentinelLink is not configured", file=sys.stderr); return 2
+    app = QApplication(sys.argv); w = QWidget(); w.setWindowTitle("SentinelLink: phone screen"); w.resize(460, 920)
+    v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
+    q = queue.Queue(maxsize=40); stop = threading.Event(); br = Bridge()
+    state = {"stop": stop, "latest": None, "pending": False, "ff": None}
+    def send(ev):
+        try: q.put_nowait(ev)
+        except queue.Full: pass
+    scr = Screen(send); v.addWidget(scr, 1)
+    note = QLabel("starting..."); note.setStyleSheet("background:#050d18;color:#7fd3ee;padding:4px 8px;font-size:12px;"); note.setWordWrap(True); v.addWidget(note)
+    bar = QHBoxLayout(); bar.setContentsMargins(0, 0, 0, 0)
+    for lab, k in (("BACK", "back"), ("HOME", "home"), ("RECENTS", "recents"), ("NOTIFS", "notifications"), ("LOCK", "lock")):
+        b = QPushButton(lab); b.setFocusPolicy(Qt.FocusPolicy.NoFocus); b.clicked.connect(lambda _, k=k: send({"t": "key", "k": k})); bar.addWidget(b)
+    bw = QWidget(); bw.setLayout(bar); v.addWidget(bw)
+    bar2 = QHBoxLayout(); bar2.setContentsMargins(0, 0, 0, 0)
+    def shot():
+        if scr.img is None: br.note.emit("Nothing to capture yet"); return
+        d = os.path.expanduser("~/Pictures/Phone"); os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, time.strftime("phone-screen-%Y%m%d-%H%M%S.png"))
+        br.note.emit(("Saved " + out.replace(os.path.expanduser("~"), "~")) if scr.img.save(out) else "Could not save the screenshot")
+    def rec_toggle():
+        if state.get("rec") is None and recbtn.text() == "REC":
+            if not state.get("h264"): br.note.emit("Recording needs the H.264 stream (new phone app)"); return
+            rec_start(state, br); recbtn.setText("STOP REC"); recbtn.setStyleSheet("color:#ff5a4a;font-weight:bold;")
+        else:
+            rec_stop(state, br); recbtn.setText("REC"); recbtn.setStyleSheet("")
+    def pin_toggle():
+        on = not bool(w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        w.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on); w.show(); pinbtn.setText("UNPIN" if on else "PIN")
+    shotbtn, recbtn, pinbtn = QPushButton("SHOT"), QPushButton("REC"), QPushButton("PIN")
+    for b_, fn in ((shotbtn, shot), (recbtn, rec_toggle), (pinbtn, pin_toggle)):
+        b_.setFocusPolicy(Qt.FocusPolicy.NoFocus); b_.clicked.connect(fn); bar2.addWidget(b_)
+    bw2 = QWidget(); bw2.setLayout(bar2); v.addWidget(bw2)
+    def on_tick():
+        state["pending"] = False; img = state["latest"]
+        if img is not None: scr.img = img; scr.update()
+    br.tick.connect(on_tick)
+    br.text.connect(lambda t: (setattr(scr, "img", None), setattr(scr, "msg", t), scr.update()))
+    br.note.connect(note.setText)
+    br.closeme.connect(lambda: w.close())
+    def closing(e):
+        stop.set()
+        ff = state.get("ff")
+        if ff and ff.poll() is None: ff.kill()
+        if state.get("rec") is not None: rec_stop(state, br)       # finish the mp4 so the recording is playable
+        if not state.get("phone_stopped"): threading.Thread(target=lambda: cl.stop_media("screen"), daemon=True).start(); time.sleep(0.3)
+        e.accept()
+    w.closeEvent = closing
+    threading.Thread(target=reader, args=(cl, br, state), daemon=True).start()
+    threading.Thread(target=sender, args=(cl, q, br, stop), daemon=True).start()
+    w.show(); return app.exec()
+
+
+if __name__ == "__main__": sys.exit(main())

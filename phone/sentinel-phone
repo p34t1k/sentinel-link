@@ -1,0 +1,2039 @@
+#!/usr/bin/python3
+"""sentinel-phone: Sentinel - HUD-style Dialer / Contacts / Messages / Notifications for the paired phone.
+Calls go Sentinel (token over the tailnet) > KDE Connect share. NO ADB anywhere (security decision). Independent of Sentinel's brain: needs only PyQt6 + KDE Connect."""
+import math, os, re, subprocess, sys, time, datetime, threading
+if "--selftest" in sys.argv: os.environ["ULTRON_PHONE_DRYRUN"] = "1"      # tests must never touch the real phone
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import uphone_core as core
+import uphone_commands as K
+import uphone_devices as DV
+import uphone_extras as XT
+if "--selftest" in sys.argv:      # run the synthetic-fixture tests (no phone, no UI) and exit
+    import unittest
+    r = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.discover(os.path.join(os.path.dirname(os.path.realpath(__file__)), "tests"), pattern="test_*.py"))
+    sys.exit(0 if r.wasSuccessful() else 1)
+from PyQt6.QtCore import QEvent, Qt, QTimer, QProcess, QPointF, QRectF, QSize, pyqtSignal, QObject
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPen, QBrush, QLinearGradient, QRadialGradient, QPolygonF, QShortcut, QKeySequence, QPixmap, QIcon, QImageReader
+from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QLineEdit, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout, QListWidget, QListWidgetItem,
+                             QCheckBox, QInputDialog, QSystemTrayIcon, QStackedWidget, QScrollArea, QAbstractButton, QStyledItemDelegate, QStyle, QFrame, QSizePolicy, QMenu, QDialog, QMessageBox)
+
+CY, GR, RD, AM = "#8f86ff", "#b3a8ff", "#ff4d5e", "#ffb840"
+OK = "#4fe3b0"   # semantic "good" (battery, link up); GR is the Warden's light-violet accent
+FD = os.path.expanduser("~/.local/share/sentinel/ui/fonts/")
+R_SUB, R_RIGHT, R_BADGE, R_HDR = Qt.ItemDataRole.UserRole + 1, Qt.ItemDataRole.UserRole + 2, Qt.ItemDataRole.UserRole + 3, Qt.ItemDataRole.UserRole + 4
+LETTERS = {"1": "", "2": "ABC", "3": "DEF", "4": "GHI", "5": "JKL", "6": "MNO", "7": "PQRS", "8": "TUV", "9": "WXYZ", "*": "", "0": "+", "#": ""}
+
+QSS = f"""
+QWidget{{background:transparent;color:#ecebff;font-family:Rajdhani;font-size:16px;}}
+QLineEdit{{background:rgba(12, 11, 30,235);border:1px solid rgba(255,255,255,26);border-radius:3px;padding:8px 12px;color:#ecebff;selection-background-color:#3a3478;}}
+QLineEdit:hover{{border:1px solid rgba(143, 134, 255,90);}}
+QLineEdit:focus{{border:1px solid {CY};background:rgba(18, 17, 44,245);}}
+QLineEdit#readout{{background:transparent;border:none;font-family:Orbitron;font-size:30px;letter-spacing:3px;padding:2px 6px;}}
+QListWidget{{background:transparent;border:none;outline:0;}}
+QScrollBar:vertical{{width:6px;background:transparent;margin:2px;}}
+QScrollBar::handle:vertical{{background:rgba(143, 134, 255,90);border-radius:3px;min-height:30px;}}
+QScrollBar::add-line,QScrollBar::sub-line,QScrollBar::add-page,QScrollBar::sub-page{{background:none;height:0;}}
+QCheckBox{{color:#b9b4ff;spacing:10px;}}
+QCheckBox::indicator{{width:16px;height:16px;border:1px solid {CY};background:rgba(4, 4, 12,200);}}
+QCheckBox::indicator:checked{{background:{GR};border:1px solid {GR};}}
+QLabel#dim{{color:#8b88ad;}} QLabel#ts{{color:#8b88ad;font-size:12px;}}
+QLabel#big{{font-family:Orbitron;font-size:21px;letter-spacing:3px;}}
+QLabel#sec{{font-family:Orbitron;font-size:19px;letter-spacing:4px;}}
+QLabel#day{{color:#8b88ad;font-family:Orbitron;font-size:9px;letter-spacing:3px;}}
+"""
+
+
+def fnt(fam, px, bold=False, sp=0):
+    f = QFont(fam); f.setPixelSize(px); f.setBold(bold)
+    if sp: f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, sp)
+    return f
+
+
+def cham(r, c=10, bl=False):
+    """Chamfered rectangle: top-left + bottom-right cut (bl=True: bottom-left + top-right)."""
+    x, y, w, h = r.x(), r.y(), r.width(), r.height(); p = QPainterPath()
+    if not bl: pts = [(x + c, y), (x + w, y), (x + w, y + h - c), (x + w - c, y + h), (x, y + h), (x, y + c)]
+    else: pts = [(x, y), (x + w - c, y), (x + w, y + c), (x + w, y + h), (x + c, y + h), (x, y + h - c)]
+    p.moveTo(*pts[0]); [p.lineTo(*q) for q in pts[1:]]; p.closeSubpath(); return p
+
+
+def hue_of(name):
+    return sum(ord(c) * (i + 3) for i, c in enumerate(name or "?")) % 360
+
+
+def initials(name):
+    w = [x for x in re.split(r"\s+", (name or "").strip()) if x and x[0].isalnum()]
+    if not w: return "?"
+    return (w[0][0] + (w[1][0] if len(w) > 1 else "")).upper()
+
+
+def draw_avatar(p, cx, cy, r, name, glow=False):
+    h = hue_of(name); hexp = QPolygonF([QPointF(cx + r * math.cos(math.radians(60 * i - 90)), cy + r * math.sin(math.radians(60 * i - 90))) for i in range(6)])
+    p.setBrush(QColor.fromHsl(h, 150, 40, 120)); p.setPen(QPen(QColor.fromHsl(h, 220, 150, 230 if glow else 170), 1.6)); p.drawPolygon(hexp)
+    p.setPen(QColor(236, 235, 255))
+    if not (name or "").strip()[:1].isalpha():       # number-only contact: person silhouette
+        p.setPen(QPen(QColor(222, 220, 255, 210), max(1.4, r * 0.09), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy - r * 0.2), r * 0.27, r * 0.27); p.drawArc(QRectF(cx - r * 0.5, cy + r * 0.12, r, r * 0.8), 0, 180 * 16); return
+    p.setFont(fnt("Orbitron", max(8, int(r * 0.62)), True)); p.drawText(QRectF(cx - r, cy - r, 2 * r, 2 * r), Qt.AlignmentFlag.AlignCenter, initials(name))
+
+
+def fmt_time(ms):
+    d = datetime.datetime.fromtimestamp(ms / 1000); n = datetime.datetime.now()
+    return d.strftime("%H:%M") if d.date() == n.date() else d.strftime("%d %b")
+
+
+def mk_item(title, sub="", right="", badge=0, uid=None):
+    it = QListWidgetItem(title); it.setData(Qt.ItemDataRole.UserRole, uid); it.setData(R_SUB, sub); it.setData(R_RIGHT, right); it.setData(R_BADGE, badge); return it
+
+
+class Bridge(QObject):
+    got = pyqtSignal(str, dict)        # member, payload   (from busctl monitor, parsed)
+    run = pyqtSignal(object)           # callable to run on the UI thread (results of offload())
+
+
+# ------------------------------------------------------------------ widgets
+class Panel(QWidget):
+    """HUD panel v2: gradient glass surface, hairline frame, one chamfered corner with an accent tick, a real section header (title + hairline)."""
+    def __init__(self, title="", accent=CY):
+        super().__init__(); self.title, self.accent = title, QColor(accent); self._over = []
+        self.lay = QVBoxLayout(self); self.lay.setContentsMargins(18, 44 if title else 18, 18, 16); self.lay.setSpacing(10)
+
+    def add_overlay(self, w): self._over.append(w); w.setGeometry(self.rect().adjusted(0, 44, 0, 0)); return w
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        for w in self._over: w.setGeometry(self.rect().adjusted(0, 44, 0, 0))
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5); c = 14
+        path = QPainterPath(); path.moveTo(r.x() + c, r.y()); path.lineTo(r.right(), r.y()); path.lineTo(r.right(), r.bottom()); path.lineTo(r.x(), r.bottom()); path.lineTo(r.x(), r.y() + c); path.closeSubpath()
+        g = QLinearGradient(0, 0, 0, r.height()); g.setColorAt(0, QColor(20, 18, 46, 232)); g.setColorAt(1, QColor(8, 7, 20, 236)); p.fillPath(path, QBrush(g))
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1)); p.drawPath(path)
+        p.setPen(QPen(self.accent, 2.4)); p.drawLine(QPointF(r.x() + c, r.y()), QPointF(r.x() + c + 44, r.y())); p.drawLine(QPointF(r.x(), r.y() + c), QPointF(r.x(), r.y() + c + 24))
+        if self.title:
+            f = fnt("Orbitron", 9, True, 3); p.setFont(f); p.setPen(QColor(190, 184, 255)); p.drawText(QPointF(20, 28), self.title)
+            tw = QFontMetrics(f).horizontalAdvance(self.title) + 3 * len(self.title)
+            p.setPen(QPen(QColor(255, 255, 255, 22), 1)); p.drawLine(QPointF(20 + tw + 14, 24), QPointF(r.right() - 18, 24))
+
+
+class Btn(QPushButton):
+    """Chamfered action button: kind = go (green) | end (red) | ghost (cyan)."""
+    def __init__(self, text, kind="ghost", h=40):
+        super().__init__(text); self.kind = kind; self.setFixedHeight(h); self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self): return QSize(QFontMetrics(fnt("Orbitron", 11, True, 2)).horizontalAdvance(self.text()) + 34, self.height())
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); col = QColor({"go": GR, "end": RD}.get(self.kind, CY)); solid = self.kind in ("go", "end")
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1); en = self.isEnabled()
+        if solid:
+            f = QColor(col); f.setAlpha((255 if self.underMouse() else 225) if en else 60)
+            if self.isDown(): f = f.darker(120)
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(f); p.drawRoundedRect(r, 7, 7); tc = QColor("#05050e") if en else QColor(122, 118, 152)
+        else:
+            f = QColor(col); f.setAlpha(60 if self.isDown() else (34 if self.underMouse() else 0) if en else 0); c2 = QColor(col); c2.setAlpha(170 if en else 60)
+            p.setBrush(f); p.setPen(QPen(c2, 1.4)); p.drawRoundedRect(r, 7, 7); tc = QColor(255, 255, 255) if (self.underMouse() and en) else (col if en else QColor(102, 98, 132))
+        p.setFont(fnt("Orbitron", 10, True, 2)); p.setPen(tc); p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, self.text())
+
+
+class Key(QPushButton):
+    def __init__(self, d):
+        super().__init__(d); self.d = d; self.setMinimumSize(86, 50); self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); path = cham(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12)
+        c = QColor(179, 168, 255) if self.isDown() else QColor(143, 134, 255); a = 110 if self.isDown() else (50 if self.underMouse() else 16)
+        f = QColor(c); f.setAlpha(a); p.fillPath(path, f); c.setAlpha(230 if self.underMouse() or self.isDown() else 120); p.setPen(QPen(c, 1.2)); p.drawPath(path)
+        p.setPen(QColor(236, 235, 255)); p.setFont(fnt("Orbitron", 22, True))
+        sub = LETTERS.get(self.d, ""); r = QRectF(self.rect())
+        p.drawText(QRectF(r.x(), r.y() + (6 if sub else 0), r.width(), r.height() * (0.66 if sub else 1)), Qt.AlignmentFlag.AlignCenter, self.d)
+        if sub: p.setPen(QColor(139, 136, 173)); p.setFont(fnt("Orbitron", 8, False, 3)); p.drawText(QRectF(r.x(), r.height() * 0.64, r.width(), r.height() * 0.3), Qt.AlignmentFlag.AlignCenter, sub)
+
+
+class Nav(QAbstractButton):
+    def __init__(self, kind, label):
+        super().__init__(); self.kind, self.label, self.badge = kind, label, 0; self.setCheckable(True); self.setFixedSize(84, 74); self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); on = self.isChecked(); hov = self.underMouse(); c = QColor(GR if on else CY)
+        if on:
+            g = QLinearGradient(0, 0, self.width(), 0); g.setColorAt(0, QColor(179, 168, 255, 70)); g.setColorAt(1, QColor(179, 168, 255, 0)); p.fillRect(self.rect(), QBrush(g))
+            p.fillRect(QRectF(0, 10, 3, self.height() - 20), QColor(GR))
+        elif hov: p.fillRect(self.rect(), QColor(143, 134, 255, 22))
+        c.setAlpha(255 if on else (220 if hov else 150)); p.setPen(QPen(c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); p.setBrush(Qt.BrushStyle.NoBrush); cx, cy = self.width() / 2, 28
+        if self.kind == "dial":
+            for i in range(3):
+                for j in range(3): p.drawPoint(QPointF(cx - 9 + i * 9, cy - 9 + j * 9)); p.drawEllipse(QPointF(cx - 9 + i * 9, cy - 9 + j * 9), 1.6, 1.6)
+        elif self.kind == "people":
+            p.drawEllipse(QPointF(cx, cy - 5), 6, 6); p.drawArc(QRectF(cx - 12, cy + 3, 24, 22), 0, 180 * 16)
+        elif self.kind == "chat":
+            p.drawPath(cham(QRectF(cx - 13, cy - 10, 26, 19), 6)); p.drawLine(QPointF(cx - 6, cy + 9), QPointF(cx - 9, cy + 15)); [p.drawPoint(QPointF(cx + d, cy)) for d in (-6, 0, 6)]
+        elif self.kind == "files":
+            p.drawPath(cham(QRectF(cx - 13, cy - 8, 26, 20), 5)); p.drawLine(QPointF(cx - 13, cy - 3), QPointF(cx - 4, cy - 3)); p.drawLine(QPointF(cx - 4, cy - 3), QPointF(cx - 1, cy - 8))
+        elif self.kind == "link":
+            p.drawEllipse(QPointF(cx - 7, cy), 8, 8); p.drawEllipse(QPointF(cx + 7, cy), 8, 8)
+        elif self.kind == "phone":
+            p.drawPath(cham(QRectF(cx - 9, cy - 13, 18, 28), 4)); p.drawLine(QPointF(cx - 3, cy + 10), QPointF(cx + 3, cy + 10)); p.drawLine(QPointF(cx - 3, cy - 9), QPointF(cx + 3, cy - 9))
+        elif self.kind == "lock":
+            p.drawRoundedRect(QRectF(cx - 10, cy - 2, 20, 15), 3, 3); p.drawArc(QRectF(cx - 6, cy - 13, 12, 14), 0, 180 * 16); p.drawPoint(QPointF(cx, cy + 5))
+        elif self.kind == "gear":
+            p.drawEllipse(QPointF(cx, cy), 5, 5); p.drawEllipse(QPointF(cx, cy), 11, 11)
+            for k in range(8): a = k * math.pi / 4; p.drawLine(QPointF(cx + 11 * math.cos(a), cy + 11 * math.sin(a)), QPointF(cx + 14 * math.cos(a), cy + 14 * math.sin(a)))
+        else:
+            p.drawArc(QRectF(cx - 10, cy - 12, 20, 22), 0, 180 * 16); p.drawLine(QPointF(cx - 10, cy - 1), QPointF(cx - 12, cy + 8)); p.drawLine(QPointF(cx + 10, cy - 1), QPointF(cx + 12, cy + 8)); p.drawLine(QPointF(cx - 12, cy + 8), QPointF(cx + 12, cy + 8)); p.drawEllipse(QPointF(cx, cy + 13), 2.2, 2.2)
+        p.setFont(fnt("Orbitron", 8, True, 2)); p.setPen(QColor(GR) if on else QColor(139, 136, 173)); p.drawText(QRectF(0, 48, self.width(), 18), Qt.AlignmentFlag.AlignCenter, self.label)
+        if self.badge:
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(AM)); p.drawEllipse(QPointF(self.width() - 20, 14), 9, 9); p.setPen(QColor(10, 10, 10)); p.setFont(fnt("Orbitron", 8, True)); p.drawText(QRectF(self.width() - 29, 5, 18, 18), Qt.AlignmentFlag.AlignCenter, str(min(self.badge, 99)))
+
+
+class ArcLogo(QWidget):
+    def __init__(self, s=70):
+        super().__init__(); self.setFixedSize(s, s); self.t0 = time.time(); self.t = QTimer(self); self.t.timeout.connect(self.update); self.t.start(50)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); t = time.time() - self.t0; cx, cy, R = self.width() / 2, self.height() / 2, self.width() / 2 - 8
+        def arc(r, s, sp, wd, col, rot): p.setPen(QPen(col, wd, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), int((s + rot) * 16), int(sp * 16))
+        p.setPen(QPen(QColor(143, 134, 255, 70), 1)); p.drawEllipse(QPointF(cx, cy), R, R)
+        for d in range(0, 360, 15):
+            a = math.radians(d + t * 6); p.setPen(QPen(QColor(143, 134, 255, 120), 1)); p.drawLine(QPointF(cx + math.cos(a) * (R + 1), cy + math.sin(a) * (R + 1)), QPointF(cx + math.cos(a) * (R + 5), cy + math.sin(a) * (R + 5)))
+        arc(R - 3, 20, 70, 2.4, QColor(160, 150, 255, 230), -t * 40); arc(R - 11, 100, 110, 2.4, QColor(179, 168, 255, 220), t * 70)
+        for q in range(4): arc(R - 19, q * 90 + 8, 30, 3, QColor(232, 230, 255, 235), t * 25)
+        p.setPen(QColor(236, 235, 255)); p.setFont(fnt("Orbitron", 7, True)); p.drawText(QRectF(cx - 24, cy - 8, 48, 16), Qt.AlignmentFlag.AlignCenter, "U")
+
+
+class Chip(QWidget):
+    """status dot + label (state: ok pulses green, warn amber, off red)."""
+    def __init__(self, text=""):
+        super().__init__(); self.text, self.state = text, "off"; self.setFixedHeight(30); self.t = QTimer(self); self.t.timeout.connect(self.update); self.t.start(80)
+
+    def set(self, text, state): self.text, self.state = text, state; self.setFixedWidth(QFontMetrics(fnt("Rajdhani", 15, True)).horizontalAdvance(text) + 56); self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); col = QColor({"ok": GR, "warn": AM}.get(self.state, RD))
+        r_ = QRectF(self.rect()).adjusted(1, 1, -1, -1); f = QColor(col); f.setAlpha(26); p.setPen(Qt.PenStyle.NoPen); p.setBrush(f); p.drawRoundedRect(r_, r_.height() / 2, r_.height() / 2); c2 = QColor(col); c2.setAlpha(120); p.setPen(QPen(c2, 1)); p.setBrush(Qt.BrushStyle.NoBrush); p.drawRoundedRect(r_, r_.height() / 2, r_.height() / 2)
+        k = 0.5 + 0.5 * math.sin(time.time() * 3) if self.state == "ok" else 1.0; g = QColor(col); g.setAlpha(int(60 * k)); p.setPen(Qt.PenStyle.NoPen); p.setBrush(g); p.drawEllipse(QPointF(17, 15), 8 * k + 2, 8 * k + 2)
+        p.setBrush(col); p.drawEllipse(QPointF(17, 15), 3.5, 3.5); p.setPen(QColor(222, 220, 255)); p.setFont(fnt("Rajdhani", 15, True)); p.drawText(QRectF(32, 0, self.width() - 36, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text)
+
+
+class BattBar(QWidget):
+    def __init__(self): super().__init__(); self.pct, self.chg = None, False; self.setFixedSize(150, 30)
+
+    def set(self, pct, chg): self.pct, self.chg = pct, chg; self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); pc = self.pct; n = 10; on = 0 if pc is None else round(pc / 10)
+        col = QColor(OK if (pc or 0) > 30 else (AM if (pc or 0) > 15 else RD))
+        for i in range(n):
+            c = QColor(col) if i < on else QColor(143, 134, 255, 40); p.fillRect(QRectF(2 + i * 9, 9, 7, 12), c)
+        p.setPen(QColor(222, 220, 255)); p.setFont(fnt("Rajdhani", 15, True)); p.drawText(QRectF(98, 0, 52, 30), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, ("--" if pc is None else f"{pc}%") + (" ⚡" if self.chg else ""))
+
+
+class RemoteKbd(QDialog):
+    """KDE Connect remote keyboard (stock widget parity): every key typed here goes live into the text field that has focus
+    on the phone. Needs the phone's Sentinel keyboard selected as the input method (the phone reports that as remoteState)."""
+    SPECIAL = {Qt.Key.Key_Backspace: 1, Qt.Key.Key_Tab: 2, Qt.Key.Key_Left: 4, Qt.Key.Key_Up: 5, Qt.Key.Key_Right: 6, Qt.Key.Key_Down: 7,
+               Qt.Key.Key_PageUp: 8, Qt.Key.Key_PageDown: 9, Qt.Key.Key_Home: 10, Qt.Key.Key_End: 11, Qt.Key.Key_Return: 12, Qt.Key.Key_Enter: 12,
+               Qt.Key.Key_Delete: 13, Qt.Key.Key_Escape: 14}
+    def __init__(self, parent=None):
+        super().__init__(parent); self.setWindowTitle("Sentinel: type on phone"); self.resize(520, 220)
+        v = QVBoxLayout(self); self.st = QLabel(""); self.st.setWordWrap(True); v.addWidget(self.st)
+        self.pad = QLabel("Click here, then type. Enter, Backspace, arrows, Tab and Esc are sent too.")
+        self.pad.setAlignment(Qt.AlignmentFlag.AlignCenter); self.pad.setMinimumHeight(90); self.pad.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.pad.setStyleSheet(f"border:1px solid {CY};color:#ecebff;font:600 16px 'Rajdhani';"); self.pad.keyPressEvent = self._key; v.addWidget(self.pad)
+        self.echo = QLabel(""); self.echo.setObjectName("dim"); v.addWidget(self.echo); self.sent = ""
+    def refresh(self):
+        rc, o = core.sh(["busctl", "--user", "get-property", "org.kde.kdeconnect", core.OBJ + "/remotekeyboard", "org.kde.kdeconnect.device.remotekeyboard", "remoteState"], 3)
+        ok = rc == 0 and o.split()[-1:] == ["true"]
+        self.st.setText("<span style='color:%s'>%s</span>" % (OK, "Phone keyboard ready.") if ok else
+                        "<span style='color:%s'>Phone keyboard not active.</span> On the phone, tap a text field and switch the keyboard to Sentinel's remote keyboard." % AM)
+        self.pad.setFocus()
+    def _send(self, *args):
+        if core.DRYRUN: return
+        sig = "s" + "i" * (len(args) > 1); subprocess.Popen(["busctl", "--user", "call", "org.kde.kdeconnect", core.OBJ + "/remotekeyboard",
+            "org.kde.kdeconnect.device.remotekeyboard", "sendKeyPress", sig, *map(str, args)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def _key(self, e):
+        sp = self.SPECIAL.get(e.key())
+        if sp: self._send("", sp); self.sent = self.sent[:-1] if sp == 1 else self.sent
+        elif e.text() and e.text().isprintable(): self._send(e.text()); self.sent = (self.sent + e.text())[-60:]
+        self.echo.setText("sent: " + self.sent)
+
+
+class CoreBadge(QWidget):
+    """drop-in for BattRing: the Warden (Sentinel's mark) with the battery % at his chest. Eyes brighten while sharing, red when the phone is offline."""
+    def __init__(self, d=190):
+        super().__init__(); self.pct, self.chg = None, False; self.setFixedSize(d, d)
+        try:
+            from warden_qt import WardenWidget, available
+            self.core = WardenWidget(d, 0, 12) if available() else None    # no art installed: just the battery text
+        except Exception:
+            self.core = None
+        if self.core: self.core.setParent(self); self.core.move(0, 0)
+    def set(self, pct, chg): self.pct, self.chg = pct, chg; self.update()
+    def set_state(self, offline=False, live=False):
+        if not self.core: return
+        self.core.set_alert(2 if offline else (1 if live else 0)); self.core.speed = 0.35 if offline else (2.2 if live else 1.0)
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setFont(fnt("Orbitron", 15, True, 1)); pc = self.pct
+        txt = "--" if pc is None else "%d%%" % pc; p.setPen(QColor(0, 0, 0, 150)); p.drawText(QRectF(0, self.height() / 2 + 16, self.width(), 24), Qt.AlignmentFlag.AlignHCenter, txt)
+        p.setPen(QColor("#ecebff")); p.drawText(QRectF(0, self.height() / 2 + 15, self.width(), 24), Qt.AlignmentFlag.AlignHCenter, txt)
+        if self.chg: p.setPen(QColor("#8f86ff")); p.setFont(fnt("Orbitron", 8, True, 2)); p.drawText(QRectF(0, self.height() / 2 + 38, self.width(), 14), Qt.AlignmentFlag.AlignHCenter, "CHARGING")
+
+
+class BattRing(QWidget):
+    """big circular battery gauge for the PHONE hero card"""
+    def __init__(self, d=124): super().__init__(); self.pct, self.chg = None, False; self.setFixedSize(d, d)
+    def set(self, pct, chg): self.pct, self.chg = pct, chg; self.update()
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); r = QRectF(self.rect()).adjusted(9, 9, -9, -9); pc = self.pct
+        col = QColor(OK if (pc or 0) > 30 else (AM if (pc or 0) > 15 else RD))
+        p.setPen(QPen(QColor(143, 134, 255, 45), 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap)); p.drawArc(r, 0, 360 * 16)
+        if pc is not None:
+            p.setPen(QPen(col, 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap)); p.drawArc(r, 90 * 16, -int(360 * 16 * pc / 100))
+        for k in range(40):                      # tick ring
+            a = k * math.pi / 20; c = QPointF(self.width() / 2, self.height() / 2); R = self.width() / 2 - 1
+            p.setPen(QPen(QColor(143, 134, 255, 70), 1)); p.drawLine(QPointF(c.x() + R * math.cos(a), c.y() + R * math.sin(a)), QPointF(c.x() + (R - 3) * math.cos(a), c.y() + (R - 3) * math.sin(a)))
+        p.setPen(QColor(236, 235, 255)); p.setFont(fnt("Orbitron", 22, True)); p.drawText(QRectF(self.rect()).adjusted(0, -8, 0, 0), Qt.AlignmentFlag.AlignCenter, "--" if pc is None else str(pc))
+        p.setPen(QColor(139, 136, 173)); p.setFont(fnt("Orbitron", 8, True, 2)); p.drawText(QRectF(self.rect()).adjusted(0, 36, 0, 0), Qt.AlignmentFlag.AlignCenter, "CHARGING" if self.chg else "BATTERY")
+
+
+class Empty(QWidget):
+    """a calm empty state: big faint icon, a title and one line of guidance (instead of a blank panel)"""
+    def __init__(self, parent, icon, title, hint):
+        super().__init__(parent); self.icon, self.title, self.hint = icon, title, hint; self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); cx, cy = self.width() / 2, self.height() / 2 - 30
+        p.save(); p.translate(cx - 22, cy - 28); p.scale(2.0, 2.0); p.setPen(QPen(QColor(143, 134, 255, 90), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)); p.setBrush(Qt.BrushStyle.NoBrush)
+        draw_icon(p, self.icon, 11, 14); p.restore()
+        p.setPen(QColor("#dcd9ff")); p.setFont(fnt("Orbitron", 11, True, 2)); p.drawText(QRectF(0, cy + 34, self.width(), 24), Qt.AlignmentFlag.AlignHCenter, self.title.upper())
+        p.setPen(QColor("#8b88ad")); p.setFont(fnt("Rajdhani", 15)); p.drawText(QRectF(24, cy + 62, self.width() - 48, 60), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap, self.hint)
+
+
+def bind_empty(lst, icon, title, hint):
+    """overlay an Empty on a list's viewport; visible exactly while the list has no rows"""
+    vp = lst.viewport(); em = Empty(vp, icon, title, hint)
+    def fit():
+        try: em.setGeometry(vp.rect()); em.setVisible(lst.count() == 0); em.raise_()
+        except RuntimeError: pass            # the widgets were already destroyed (window closing)
+    class F(QObject):
+        def eventFilter(self, o, ev):
+            if ev.type() == QEvent.Type.Resize: fit()
+            return False
+    lst._empty_filter = F(lst); vp.installEventFilter(lst._empty_filter)
+    m = lst.model()
+    for sig in (m.rowsInserted, m.rowsRemoved, m.modelReset, m.layoutChanged): sig.connect(lambda *_: fit())
+    fit(); return em
+
+
+def detail_empty(panel, lst, icon, title, hint):
+    """cover a detail panel with "pick something" guidance until the list has a selection"""
+    em = panel.add_overlay(Empty(panel, icon, title, hint))
+    def upd(*_):
+        try: em.setVisible(lst.currentRow() < 0); em.raise_()
+        except RuntimeError: pass
+    lst.currentRowChanged.connect(upd); lst.model().rowsInserted.connect(upd); lst.model().rowsRemoved.connect(upd); lst.model().modelReset.connect(upd); upd(); return em
+
+
+class ActionRow(QAbstractButton):
+    """one action as a list row: icon | TITLE + subtitle | state. Used in the SHARE / CONTROL / SEND groups. kind: ghost (normal) | end (live / in use, red)."""
+    def __init__(self, icon, title, sub="", kind="ghost", tip=""):
+        super().__init__(); self.icon, self.label, self.sub, self.kind = icon, title, sub, kind
+        self.setFixedHeight(62); self.setCursor(Qt.CursorShape.PointingHandCursor); self.setToolTip(tip); self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.t = QTimer(self); self.t.timeout.connect(lambda: self.update() if self.kind == "end" else None); self.t.start(90)
+    def setText(self, t): self.label = t; self.update()
+    def text(self): return self.label
+    def set_state(self, title, sub, kind): self.label, self.sub, self.kind = title, sub, kind; self.update()
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); live = self.kind == "end"; col = QColor(RD if live else CY)
+        if self.underMouse() or self.isDown():
+            f = QColor(col); f.setAlpha(46 if self.isDown() else 24); p.fillRect(self.rect().adjusted(0, 1, 0, -1), f)
+        p.setPen(QPen(QColor(255, 255, 255, 14), 1)); p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+        p.save(); p.translate(12, 0); p.setPen(QPen(QColor(col), 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)); p.setBrush(Qt.BrushStyle.NoBrush)
+        draw_icon(p, self.icon, 22, self.height() / 2); p.restore()
+        p.setPen(QColor("#ecebff")); p.setFont(fnt("Orbitron", 10, True, 2)); p.drawText(QPointF(66, 27), self.label.upper())
+        p.setPen(QColor("#ff8a7a" if live else "#8b88ad")); p.setFont(fnt("Rajdhani", 14)); p.drawText(QPointF(66, 47), self.sub)
+        if live:
+            k = 0.5 + 0.5 * math.sin(time.time() * 4); c2 = QColor(RD); c2.setAlpha(int(90 + 150 * k)); p.setPen(Qt.PenStyle.NoPen); p.setBrush(c2); p.drawEllipse(QPointF(self.width() - 22, self.height() / 2), 5, 5)
+        else:
+            p.setPen(QPen(QColor(143, 134, 255, 150), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); cx, cy = self.width() - 22, self.height() / 2
+            p.drawLine(QPointF(cx - 3, cy - 6), QPointF(cx + 3, cy)); p.drawLine(QPointF(cx + 3, cy), QPointF(cx - 3, cy + 6))
+
+
+def tray_icon(live):
+    """the Sentinel warden sigil; a red dot in the corner while the phone camera or screen is live"""
+    base = hex_icon(64).pixmap(64, 64)
+    if live:
+        p = QPainter(base); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setBrush(QColor("#ff3b30")); p.setPen(QPen(QColor("#06060f"), 3)); p.drawEllipse(40, 4, 20, 20); p.end()
+    return QIcon(base)
+
+
+def draw_icon(p, k, cx, cy):
+    """the line icons of the HUD (pen/brush already set by the caller)"""
+    if k == "find":
+        p.drawEllipse(QPointF(cx, cy), 4, 4)
+        for r_ in (9, 14): p.drawArc(QRectF(cx - r_, cy - r_, 2 * r_, 2 * r_), 40 * 16, 100 * 16); p.drawArc(QRectF(cx - r_, cy - r_, 2 * r_, 2 * r_), 220 * 16, 100 * 16)
+    elif k == "ping":
+        p.drawLine(QPointF(cx - 14, cy), QPointF(cx - 6, cy)); p.drawLine(QPointF(cx - 6, cy), QPointF(cx - 2, cy - 11)); p.drawLine(QPointF(cx - 2, cy - 11), QPointF(cx + 3, cy + 11)); p.drawLine(QPointF(cx + 3, cy + 11), QPointF(cx + 7, cy)); p.drawLine(QPointF(cx + 7, cy), QPointF(cx + 14, cy))
+    elif k == "lock":
+        p.drawRoundedRect(QRectF(cx - 10, cy - 3, 20, 15), 3, 3); p.drawArc(QRectF(cx - 6, cy - 14, 12, 16), 0, 180 * 16)
+    elif k == "clip":
+        p.drawRoundedRect(QRectF(cx - 10, cy - 11, 20, 24), 3, 3); p.drawRoundedRect(QRectF(cx - 5, cy - 14, 10, 6), 2, 2); p.drawLine(QPointF(cx - 5, cy), QPointF(cx + 5, cy)); p.drawLine(QPointF(cx - 5, cy + 6), QPointF(cx + 2, cy + 6))
+    elif k == "send":
+        p.drawLine(QPointF(cx - 12, cy + 10), QPointF(cx + 12, cy - 11)); p.drawLine(QPointF(cx + 12, cy - 11), QPointF(cx + 5, cy + 12)); p.drawLine(QPointF(cx + 5, cy + 12), QPointF(cx, cy + 2)); p.drawLine(QPointF(cx, cy + 2), QPointF(cx - 12, cy + 10))
+    elif k == "text":
+        p.drawPath(cham(QRectF(cx - 13, cy - 10, 26, 19), 6)); p.drawLine(QPointF(cx - 6, cy + 9), QPointF(cx - 9, cy + 15))
+    elif k == "mirror":
+        p.drawRoundedRect(QRectF(cx - 8, cy - 14, 16, 28), 3, 3); p.drawArc(QRectF(cx + 7, cy - 8, 12, 16), -80 * 16, 160 * 16); p.drawArc(QRectF(cx - 19, cy - 8, 12, 16), 100 * 16, 160 * 16)
+    elif k == "eye":
+        p.drawArc(QRectF(cx - 14, cy - 8, 28, 16), 0, 180 * 16); p.drawArc(QRectF(cx - 14, cy - 8, 28, 16), 180 * 16, 180 * 16); p.drawEllipse(QPointF(cx, cy), 4, 4)
+    elif k == "link":
+        p.drawEllipse(QPointF(cx - 7, cy), 8, 8); p.drawEllipse(QPointF(cx + 7, cy), 8, 8)
+    elif k == "gear":
+        p.drawEllipse(QPointF(cx, cy), 4, 4); p.drawEllipse(QPointF(cx, cy), 10, 10)
+        for q in range(8): an = q * math.pi / 4; p.drawLine(QPointF(cx + 10 * math.cos(an), cy + 10 * math.sin(an)), QPointF(cx + 13 * math.cos(an), cy + 13 * math.sin(an)))
+    elif k == "apps":
+        for a_ in (-1, 1):
+            for b_ in (-1, 1): p.drawRoundedRect(QRectF(cx + a_ * 8 - 6, cy + b_ * 8 - 6, 12, 12), 2, 2)
+    elif k == "photo":
+        p.drawRoundedRect(QRectF(cx - 13, cy - 10, 26, 20), 3, 3); p.drawEllipse(QPointF(cx - 5, cy - 3), 2.5, 2.5); p.drawLine(QPointF(cx - 13, cy + 8), QPointF(cx - 3, cy + 1)); p.drawLine(QPointF(cx - 3, cy + 1), QPointF(cx + 4, cy + 6)); p.drawLine(QPointF(cx + 4, cy + 6), QPointF(cx + 8, cy + 3)); p.drawLine(QPointF(cx + 8, cy + 3), QPointF(cx + 13, cy + 8))
+    elif k == "cam":
+        p.drawRoundedRect(QRectF(cx - 13, cy - 7, 20, 16), 3, 3); p.drawLine(QPointF(cx + 7, cy - 2), QPointF(cx + 14, cy - 7)); p.drawLine(QPointF(cx + 14, cy - 7), QPointF(cx + 14, cy + 9)); p.drawLine(QPointF(cx + 14, cy + 9), QPointF(cx + 7, cy + 4))
+    elif k == "globe":
+        p.drawEllipse(QPointF(cx, cy), 12, 12); p.drawEllipse(QPointF(cx, cy), 5, 12); p.drawLine(QPointF(cx - 12, cy), QPointF(cx + 12, cy))
+    elif k == "dial":
+        for i in range(3):
+            for j in range(3): p.drawEllipse(QPointF(cx - 9 + i * 9, cy - 9 + j * 9), 1.8, 1.8)
+
+
+class Tile(QAbstractButton):
+    """icon + label action tile (painted line icon, hover glow, 78 px tall = comfortable target)"""
+    def __init__(self, icon, label, kind="ghost", tip=""):
+        super().__init__(); self.icon, self.label, self.kind = icon, label, kind; self.setFixedHeight(78); self.setCursor(Qt.CursorShape.PointingHandCursor); self.setToolTip(tip)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    def setText(self, t): self.label = t; self.update()
+    def text(self): return self.label
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); col = QColor({"go": GR, "end": RD}.get(self.kind, CY)); on = self.isEnabled()
+        a = 110 if self.isDown() else (60 if self.underMouse() else 22)
+        path = cham(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10); f = QColor(col); f.setAlpha(a if on else 6); p.fillPath(path, f)
+        c2 = QColor(col); c2.setAlpha(190 if self.underMouse() else 110); p.setPen(QPen(c2, 1.3)); p.drawPath(path)
+        cx, cy = self.width() / 2, 28; p.setPen(QPen(QColor(col) if on else QColor(95, 92, 130), 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)); p.setBrush(Qt.BrushStyle.NoBrush); k = self.icon
+        draw_icon(p, k, cx, cy)
+        p.setFont(fnt("Orbitron", 8, True, 2)); p.setPen(QColor(255, 255, 255) if self.underMouse() else (QColor(col) if on else QColor(95, 92, 130))); p.drawText(QRectF(0, 50, self.width(), 22), Qt.AlignmentFlag.AlignCenter, self.label)
+
+
+class Wave(QWidget):
+    def __init__(self): super().__init__(); self.setFixedHeight(34); self.t = QTimer(self); self.t.timeout.connect(self.update)
+
+    def showEvent(self, e): self.t.start(60)
+
+    def hideEvent(self, e): self.t.stop()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); t = time.time(); n = max(8, self.width() // 8)
+        for i in range(n):
+            h = 4 + 26 * abs(math.sin(t * 5 + i * 0.55) * math.sin(t * 1.7 + i * 0.21)); c = QColor(GR); c.setAlpha(190)
+            p.fillRect(QRectF(i * 8 + 1, (self.height() - h) / 2, 4, h), c)
+
+
+class Avatar(QWidget):
+    def __init__(self, s=84): super().__init__(); self.n = ""; self.setFixedSize(s, s)
+
+    def set(self, n): self.n = n; self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.n: draw_avatar(p, self.width() / 2, self.height() / 2, self.width() / 2 - 3, self.n, True)
+
+
+class RowDelegate(QStyledItemDelegate):
+    H = 60
+    def sizeHint(self, o, i): return QSize(o.rect.width(), 30 if i.data(R_HDR) else self.H)
+
+    def paint(self, p, o, i):
+        if i.data(R_HDR):
+            p.save(); r = QRectF(o.rect); p.fillRect(r, QColor(143, 134, 255, 14)); p.setPen(QColor(GR)); p.setFont(fnt("Orbitron", 11, True)); p.drawText(QRectF(r.x() + 18, r.y(), r.width() - 20, r.height()), Qt.AlignmentFlag.AlignVCenter, i.data(Qt.ItemDataRole.DisplayRole) or ""); p.restore(); return
+        p.save(); p.setRenderHint(QPainter.RenderHint.Antialiasing); r = QRectF(o.rect); sel = bool(o.state & QStyle.StateFlag.State_Selected); hov = bool(o.state & QStyle.StateFlag.State_MouseOver)
+        if sel: p.fillRect(r, QColor(179, 168, 255, 32)); p.fillRect(QRectF(r.x(), r.y() + 8, 3, r.height() - 16), QColor(GR))
+        elif hov: p.fillRect(r, QColor(143, 134, 255, 20))
+        p.setPen(QColor(143, 134, 255, 26)); p.drawLine(QPointF(r.x() + 64, r.bottom() - .5), QPointF(r.right(), r.bottom() - .5))
+        name = i.data(Qt.ItemDataRole.DisplayRole) or ""; sub = i.data(R_SUB) or ""; right = i.data(R_RIGHT) or ""; badge = i.data(R_BADGE) or 0
+        draw_avatar(p, r.x() + 34, r.center().y(), 19, name, sel)
+        rw = 0
+        if right: p.setFont(fnt("Rajdhani", 13)); rw = QFontMetrics(p.font()).horizontalAdvance(right); p.setPen(QColor(139, 136, 173)); p.drawText(QRectF(r.right() - rw - 14, r.y() + 10, rw + 4, 18), Qt.AlignmentFlag.AlignRight, right)
+        tx = r.x() + 64; w = r.width() - 64 - 16 - max(rw, 0) - (30 if badge else 0)
+        p.setFont(fnt("Rajdhani", 17, True)); p.setPen(QColor(246, 245, 255)); p.drawText(QPointF(tx, r.y() + 26), QFontMetrics(p.font()).elidedText(name, Qt.TextElideMode.ElideRight, int(w)))
+        p.setFont(fnt("Rajdhani", 14)); p.setPen(QColor(160, 152, 235) if not badge else QColor(226, 223, 255)); p.drawText(QPointF(tx, r.y() + 46), QFontMetrics(p.font()).elidedText(sub.replace("\n", " "), Qt.TextElideMode.ElideRight, int(r.width() - 64 - 50)))
+        if badge:
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(AM)); p.drawRoundedRect(QRectF(r.right() - 38, r.y() + 32, 26, 18), 9, 9); p.setPen(QColor(10, 10, 10)); p.setFont(fnt("Orbitron", 9, True)); p.drawText(QRectF(r.right() - 38, r.y() + 32, 26, 18), Qt.AlignmentFlag.AlignCenter, str(badge))
+        p.restore()
+
+
+def hud_list():
+    l = QListWidget(); l.setItemDelegate(RowDelegate()); l.setMouseTracking(True); l.setFrameShape(QFrame.Shape.NoFrame); l.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel); l.setUniformItemSizes(True); l.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); return l
+
+
+class FavStrip(QWidget):
+    """Quick-dial strip: hexagon avatars of starred contacts; click loads the number (never auto-dials)."""
+    picked = pyqtSignal(str)
+    def __init__(self): super().__init__(); self.items = []; self.hov = -1; self.setFixedHeight(74); self.setMouseTracking(True)
+    def set(self, favs): self.items = favs[:12]; self.setVisible(bool(self.items)); self.update()
+    def _at(self, x):
+        i = int((x - 8) // 68); return i if 0 <= i < len(self.items) else -1
+    def mouseMoveEvent(self, e): self.hov = self._at(e.position().x()); self.update()
+    def leaveEvent(self, e): self.hov = -1; self.update()
+    def mousePressEvent(self, e):
+        i = self._at(e.position().x())
+        if i >= 0: self.picked.emit(self.items[i]["number"])
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.items: p.setPen(QColor(139, 136, 173)); p.setFont(fnt("Rajdhani", 14)); p.drawText(QRectF(8, 0, self.width() - 16, 74), Qt.AlignmentFlag.AlignVCenter, "No favourites yet. Open PEOPLE and press FAVOURITE on a contact."); return
+        for i, f in enumerate(self.items):
+            cx = 8 + 34 + i * 68; draw_avatar(p, cx, 29, 25, f["name"] or "?", i == self.hov)
+            p.setFont(fnt("Rajdhani", 12)); p.setPen(QColor(190, 184, 255)); p.drawText(QRectF(cx - 33, 56, 66, 16), Qt.AlignmentFlag.AlignHCenter, QFontMetrics(p.font()).elidedText((f["name"] or f["number"]).split()[0], Qt.TextElideMode.ElideRight, 64))
+
+
+class Bubble(QWidget):
+    def __init__(self, text, ts, mine, otp=None, on_copy=None):
+        super().__init__(); self.mine = mine; l = QVBoxLayout(self); l.setContentsMargins(16, 10, 16, 8); l.setSpacing(3)
+        a = QLabel(text); a.setWordWrap(True); a.setMaximumWidth(430); a.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); a.setStyleSheet("font-size:17px;")
+        b = QLabel(ts); b.setObjectName("ts"); b.setAlignment(Qt.AlignmentFlag.AlignRight if mine else Qt.AlignmentFlag.AlignLeft); l.addWidget(a)
+        if otp and on_copy:
+            cb = Btn("COPY CODE", "go", 30); cb.clicked.connect(lambda: on_copy(otp)); l.addWidget(cb, 0, Qt.AlignmentFlag.AlignLeft)
+        l.addWidget(b)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); c = QColor(GR if self.mine else CY); path = cham(QRectF(self.rect()).adjusted(1, 1, -1, -1), 11, bl=not self.mine)
+        f = QColor(c); f.setAlpha(34 if self.mine else 16); p.fillPath(path, f); c.setAlpha(150); p.setPen(QPen(c, 1.2)); p.drawPath(path)
+
+
+class Chat(QScrollArea):
+    def __init__(self):
+        super().__init__(); self.setWidgetResizable(True); self.setFrameShape(QFrame.Shape.NoFrame); self.inner = QWidget(); self.col = QVBoxLayout(self.inner); self.col.setContentsMargins(6, 6, 10, 6); self.col.setSpacing(8); self.col.addStretch(1); self.setWidget(self.inner)
+
+    def clear(self):
+        while self.col.count() > 1:
+            it = self.col.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+
+    def add(self, w, mine=None):
+        row = QHBoxLayout(); row.setContentsMargins(0, 0, 0, 0)
+        if mine is True: row.addStretch(1); row.addWidget(w)
+        elif mine is False: row.addWidget(w); row.addStretch(1)
+        else: row.addStretch(1); row.addWidget(w); row.addStretch(1)
+        box = QWidget(); box.setLayout(row); self.col.insertWidget(self.col.count() - 1, box)
+
+    def bottom(self): QTimer.singleShot(30, lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()))
+
+
+def sec(text, sub=""):
+    w = QWidget(); l = QVBoxLayout(w); l.setContentsMargins(0, 0, 0, 0); l.setSpacing(0); a = QLabel(text); a.setObjectName("sec"); l.addWidget(a)
+    if sub: b = QLabel(sub); b.setObjectName("dim"); l.addWidget(b)
+    return w
+
+
+class WinCtl(QWidget):
+    """HUD window buttons (minimise / maximise / close) - replaces the OS title bar."""
+    def __init__(self, win):
+        super().__init__(win); self.win = win; self.setFixedSize(104, 26); self.setMouseTracking(True); self.hov = -1
+    def _i(self, x): return min(2, max(0, int(x // 36)))
+    def mouseMoveEvent(self, e): self.hov = self._i(e.position().x()); self.update()
+    def leaveEvent(self, e): self.hov = -1; self.update()
+    def mousePressEvent(self, e):
+        i = self._i(e.position().x())
+        if i == 0: self.win.showMinimized()
+        elif i == 1: self.win.showNormal() if self.win.isMaximized() else self.win.showMaximized()
+        else: self.win.close()
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for i, col in enumerate((CY, CY, RD)):
+            r = QRectF(i * 36 + 1, 1, 32, 24); c = QColor(col); path = cham(r, 6); f = QColor(c); f.setAlpha(70 if self.hov == i else 22); p.fillPath(path, f); c.setAlpha(190 if self.hov == i else 110); p.setPen(QPen(c, 1.2)); p.drawPath(path)
+            p.setPen(QPen(QColor(236, 235, 255), 1.6)); cx, cy = r.center().x(), r.center().y()
+            if i == 0: p.drawLine(QPointF(cx - 5, cy + 3), QPointF(cx + 5, cy + 3))
+            elif i == 1: p.drawRect(QRectF(cx - 5, cy - 4, 10, 8))
+            else: p.drawLine(QPointF(cx - 4, cy - 4), QPointF(cx + 4, cy + 4)); p.drawLine(QPointF(cx - 4, cy + 4), QPointF(cx + 4, cy - 4))
+
+
+class CallBanner(QWidget):
+    """Incoming-call strip shown on every page: answer on laptop / on phone, reject, reject with a text."""
+    def __init__(self, win):
+        super().__init__(); self.win = win; self.setFixedHeight(64); self.number = ""; self.hide()
+        l = QHBoxLayout(self); l.setContentsMargins(18, 8, 14, 8); l.setSpacing(8)
+        self.lbl = QLabel("INCOMING CALL"); self.lbl.setStyleSheet(f"color:{GR};font-family:Orbitron;font-size:13px;letter-spacing:3px;")
+        l.addWidget(self.lbl, 1)
+        a = Btn("ANSWER HERE", "go", 38); a.clicked.connect(win.answer_laptop); b = Btn("ANSWER ON PHONE", "ghost", 38); b.clicked.connect(win.answer_phone)
+        c = Btn("REJECT", "end", 38); c.clicked.connect(win.reject_call); d = Btn("REJECT + TEXT", "end", 38); d.clicked.connect(self.reject_text)
+        for w in (a, b, c, d): l.addWidget(w)
+        self.t = QTimer(self); self.t.timeout.connect(self.update); self.t.start(120)
+
+    def reject_text(self):
+        m = QMenu(self)
+        for t in core.settings_load()["reject_texts"]:
+            m.addAction(t, lambda t=t: self.win.reject_call(text=t))
+        m.exec(self.mapToGlobal(self.rect().bottomRight()))
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); k = 0.5 + 0.5 * math.sin(time.time() * 6); path = cham(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12)
+        f = QColor(179, 168, 255); f.setAlpha(int(22 + 26 * k)); p.fillPath(path, f); c = QColor(179, 168, 255, int(120 + 100 * k)); p.setPen(QPen(c, 1.6)); p.drawPath(path)
+
+
+# ------------------------------------------------------------------ main window
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICON_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons")  # bundled hicolor set, sourced from ~/src/sentinel
+
+
+def hex_icon(s=64):
+    """Sentinel's warden sigil (also used for the tray): the bundled PNG closest to s, scaled to fit."""
+    from PyQt6.QtGui import QPixmap, QIcon
+    src = min(ICON_SIZES, key=lambda n: abs(n - s))
+    pm = QPixmap(os.path.join(ICON_DIR, f"{src}x{src}/apps/sentinel-phone.png"))
+    if not pm.isNull() and pm.width() != s:
+        pm = pm.scaled(s, s, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return QIcon(pm)
+
+
+class Toast(QWidget):
+    """Sentinel-themed new-SMS popup: title, preview, REPLY / DISMISS. Auto-closes after 12 s."""
+    def __init__(self, title, preview, on_reply, heading="NEW MESSAGE"):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setWindowTitle("Sentinel message")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground); self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating); self.setFixedSize(380, 128)
+        l = QVBoxLayout(self); l.setContentsMargins(18, 14, 18, 12); l.setSpacing(4)
+        t = QLabel(heading + ("  ·  " + title if title else "")); t.setStyleSheet(f"color:{GR};font-family:Orbitron;font-size:12px;letter-spacing:1px;")
+        b = QLabel(preview); b.setWordWrap(True); b.setStyleSheet("font-size:15px;"); l.addWidget(t); l.addWidget(b, 1)
+        row = QHBoxLayout(); row.addStretch(1); rb, db = Btn("REPLY", "go", 28), Btn("DISMISS", "ghost", 28); row.addWidget(db) if on_reply is None else (row.addWidget(rb), row.addWidget(db)); l.addLayout(row)
+        rb.clicked.connect(lambda: (on_reply(), self.close())); db.clicked.connect(self.close)
+        scr = QApplication.primaryScreen().availableGeometry(); self.move(scr.right() - self.width() - 20, scr.top() + 20)
+        QTimer.singleShot(12000, self.close)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); path = cham(QRectF(2, 2, self.width() - 4, self.height() - 4), 14)
+        p.fillPath(path, QColor(3, 12, 24, 240)); p.setPen(QPen(QColor(179, 168, 255, 200), 1.4)); p.drawPath(path)
+
+
+class CallPopup(QWidget):
+    """Phone Link-style incoming-call card: small, frameless, always on top, top-right. The main window stays where it is."""
+    def __init__(self, win):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.win = win; self.setWindowTitle("Sentinel call card"); self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground); self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating); self.setFixedSize(400, 150)
+        l = QVBoxLayout(self); l.setContentsMargins(18, 14, 18, 14); l.setSpacing(6)
+        top = QHBoxLayout(); self.av = Avatar(44); top.addWidget(self.av)
+        col = QVBoxLayout(); h = QLabel("INCOMING CALL"); h.setStyleSheet(f"color:{GR};font-family:Orbitron;font-size:11px;letter-spacing:3px;")
+        self.name = QLabel(""); self.name.setStyleSheet("color:#ecebff;font-size:17px;font-weight:600;"); col.addWidget(h); col.addWidget(self.name); top.addLayout(col, 1); l.addLayout(top)
+        row = QHBoxLayout(); row.setSpacing(8)
+        a = Btn("ANSWER", "go", 34); a.clicked.connect(win.answer_laptop); b = Btn("ON PHONE", "ghost", 34); b.clicked.connect(win.answer_phone)
+        c = Btn("DECLINE", "end", 34); c.clicked.connect(win.reject_call)
+        for w in (a, b, c): row.addWidget(w)
+        l.addLayout(row)
+
+    def present(self, label):
+        who = re.sub(r"^\s*incoming call\s*", "", label, flags=re.I).strip() or "Unknown caller"
+        self.name.setText(who); self.av.set(who)
+        scr = QApplication.primaryScreen().availableGeometry(); self.move(scr.right() - self.width() - 20, scr.top() + 20)
+        self.show(); self.raise_()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); path = cham(QRectF(2, 2, self.width() - 4, self.height() - 4), 14)
+        p.fillPath(path, QColor(5, 5, 14, 245)); p.setPen(QPen(QColor(179, 168, 255, 220), 1.6)); p.drawPath(path)
+
+
+class NotifToast(QWidget):
+    """Sentinel-themed phone-notification popup (WhatsApp, Instagram, etc): app, title, preview, REPLY / DISMISS. Auto-closes after 10 s."""
+    def __init__(self, n, on_reply, on_dismiss):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setWindowTitle("Sentinel notification")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground); self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating); self.setFixedSize(380, 112)
+        l = QVBoxLayout(self); l.setContentsMargins(18, 12, 18, 10); l.setSpacing(4)
+        t = QLabel((n["app"] or "NOTIFICATION").upper() + ("  ·  " + n["title"] if n["title"] else "")); t.setStyleSheet(f"color:{GR};font-family:Orbitron;font-size:11px;letter-spacing:1px;")
+        b = QLabel(n["text"][:140]); b.setWordWrap(True); b.setStyleSheet("font-size:14px;"); l.addWidget(t); l.addWidget(b, 1)
+        row = QHBoxLayout(); row.addStretch(1); db = Btn("DISMISS", "ghost", 26); row.addWidget(db)
+        if n["reply_id"]:
+            rb = Btn("REPLY", "go", 26); row.addWidget(rb)
+            rb.clicked.connect(lambda: (on_reply(), self.close()))
+        l.addLayout(row)
+        db.clicked.connect(lambda: (on_dismiss(), self.close()))
+        scr = QApplication.primaryScreen().availableGeometry(); self.move(scr.right() - self.width() - 20, scr.top() + 160)
+        QTimer.singleShot(10000, self.close)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); path = cham(QRectF(2, 2, self.width() - 4, self.height() - 4), 14)
+        p.fillPath(path, QColor(3, 12, 24, 240)); p.setPen(QPen(QColor(179, 168, 255, 200), 1.4)); p.drawPath(path)
+
+
+class LocateDialog(QDialog):
+    """Live phone location (anti-theft): refreshes every 5 s while open, which also keeps the phone's GPS on. Lost mode keeps it recording when this is closed."""
+    def __init__(self, win):
+        super().__init__(win, Qt.WindowType.Dialog); self.win = win; self.setWindowTitle("Locate phone"); self.setMinimumWidth(460); self.fix = None; self.lost = False
+        l = QVBoxLayout(self); l.setContentsMargins(20, 18, 20, 16); l.setSpacing(8)
+        h = QLabel("LOCATE PHONE"); h.setStyleSheet(f"color:{GR};font-family:Orbitron;font-size:13px;letter-spacing:3px;")
+        self.pos = QLabel("asking the phone..."); self.pos.setStyleSheet("font-size:17px;font-weight:600;"); self.sub = QLabel(""); self.sub.setWordWrap(True)
+        self.me = QLabel(""); self.me.setWordWrap(True)
+        for w in (h, self.pos, self.sub, self.me): l.addWidget(w)
+        row = QHBoxLayout(); self.mapb = Btn("OPEN MAP", "go", 34); self.mapb.clicked.connect(self.open_map); self.lostb = Btn("LOST MODE: OFF", "ghost", 34); self.lostb.clicked.connect(self.toggle_lost)
+        row.addWidget(self.mapb); row.addWidget(self.lostb); l.addLayout(row)
+        self.t = QTimer(self); self.t.timeout.connect(self.poll); self.t.start(5000); self.poll()
+
+    def poll(self):
+        def work():
+            import uphone_locate as UL
+            c = self.win._client(); r = c.location(); return r, UL.age_text(r.get("age_s"))
+        def done(res):
+            if isinstance(res, Exception): self.pos.setText("phone not reachable"); self.sub.setText("It will report as soon as it is online again. Lost mode (if on) keeps recording on the phone."); return
+            r, age = res; self.lost = bool(r.get("lost")); self.fix = r.get("fix")
+            self.lostb.setText("LOST MODE: ON (tap to stop)" if self.lost else "LOST MODE: OFF"); self.lostb.setEnabled(True)
+            if self.fix: self.pos.setText("%.5f, %.5f" % (self.fix["lat"], self.fix["lon"])); self.sub.setText("accuracy %d m  ·  %s  ·  %s  ·  battery %s%%%s" % (self.fix["acc"], self.fix["prov"], age, r.get("battery"), "" if r.get("background") else "  ·  background location NOT allowed"))
+            else: self.pos.setText("waiting for a GPS fix..."); self.sub.setText("battery %s%%" % r.get("battery"))
+        self.win.offload(work, done, key="locate")
+
+    def open_map(self):
+        if self.fix:
+            import uphone_locate as UL, webbrowser; webbrowser.open(UL.map_url(self.fix["lat"], self.fix["lon"]))
+
+    def toggle_lost(self):
+        want = not self.lost; self.lostb.setEnabled(False)
+        self.win.offload(lambda: self.win._client().set_lost(want), lambda r: (self.win.say("Lost mode failed: %s" % r if isinstance(r, Exception) else "Lost mode " + ("ON: the phone records its trail until you stop it." if want else "OFF."), not isinstance(r, Exception)), self.poll()))
+
+
+class Palette(QDialog):
+    """Ctrl+K command palette: type, arrows, Enter runs the highlighted result. Texts are only proposed here (the window confirms)."""
+    def __init__(self, win):
+        super().__init__(win, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog); self.win = win; self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground); self.setFixedSize(560, 380)
+        l = QVBoxLayout(self); l.setContentsMargins(20, 18, 20, 16); l.setSpacing(8)
+        self.q = QLineEdit(); self.q.setPlaceholderText("call <name> · text <name> <message> · open files · find phone · view screen"); self.lst = hud_list()
+        l.addWidget(self.q); l.addWidget(self.lst, 1); self.res = []
+        self.q.textChanged.connect(self.refill); self.q.returnPressed.connect(self.run); self.lst.itemActivated.connect(lambda _: self.run()); self.q.installEventFilter(self); self.refill()
+
+    def eventFilter(self, o, e):
+        if o is self.q and e.type() == e.Type.KeyPress and e.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+            r = self.lst.currentRow() + (1 if e.key() == Qt.Key.Key_Down else -1); self.lst.setCurrentRow(max(0, min(self.lst.count() - 1, r))); return True
+        return super().eventFilter(o, e)
+
+    def refill(self):
+        self.res = core.palette_results(self.q.text(), self.win.book); self.lst.clear()
+        for r in self.res: self.lst.addItem(mk_item(r["label"], r["sub"]))
+        if self.res: self.lst.setCurrentRow(0)
+
+    def run(self):
+        i = self.lst.currentRow()
+        if i < 0 or i >= len(self.res): return
+        r = self.res[i]; self.accept(); self.win.run_palette(r)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); path = cham(QRectF(2, 2, self.width() - 4, self.height() - 4), 14)
+        p.fillPath(path, QColor(5, 5, 14, 245)); p.setPen(QPen(QColor(179, 168, 255, 200), 1.4)); p.drawPath(path)
+
+
+class Phone(QWidget):
+    def __init__(self):
+        super().__init__(); self.setWindowTitle("Sentinel"); self.setWindowFlag(Qt.WindowType.FramelessWindowHint); self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground); self.setMouseTracking(True); self.resize(1180, 840); self.setMinimumSize(1000, 800); self.setAcceptDrops(True)
+        self.settings = core.settings_load(); self.book = core.Book(); self.convs = {}      # thread -> {"addresses":[], "msgs":{uid: msg}}
+        self.watch = core.PhoneWatch(); self.cur = None; self.notifs = {}; self.was_up = False; self.call_since = None; self.cshown = []
+        root = QHBoxLayout(self); root.setContentsMargins(26, 52, 26, 22); root.setSpacing(0)
+        rail = QVBoxLayout(); rail.setSpacing(2); lg = self._rail_core(66); rail.addWidget(lg, 0, Qt.AlignmentFlag.AlignHCenter); rail.addSpacing(14)
+        self.nav = []; import uphone_security as _us
+        for i, (k, lab) in enumerate((("dial", "DIAL"), ("people", "PEOPLE"), ("chat", "TEXTS"), ("bell", "ALERTS"), ("files", "FILES"), ("gear", "SETUP"))):
+            b = Nav(k, lab); b.clicked.connect(lambda _, i=i: self.go(i)); rail.addWidget(b); self.nav.append(b)
+        hb = Nav("phone", "PHONE"); hb.clicked.connect(lambda _: self.go(6)); rail.insertWidget(2, hb); self.nav.append(hb)
+        db = Nav("link", "DEVICES"); db.clicked.connect(lambda _: self.go(7)); rail.insertWidget(8, db); self.nav.append(db)
+        sb = Nav("lock", "SECURE"); sb.clicked.connect(lambda _: self.go(8)); rail.insertWidget(9, sb); self.nav.append(sb)
+        rail.addStretch(1); rail_w = QWidget(); rail_w.setLayout(rail); rail_w.setFixedWidth(88); root.addWidget(rail_w)
+        main = QVBoxLayout(); main.setContentsMargins(16, 0, 0, 0); main.setSpacing(12)
+        self.title = sec("DIALER", "Place a call"); self.title_box = QHBoxLayout(); self.title_box.addWidget(self.title); self.title_box.addStretch(1)
+        self.chip_link, self.chip_net = Chip("LINK ?"), Chip("TAILNET"); self.batt = BattBar()
+        self.chip_live = Chip(""); self.chip_live.setVisible(False)
+        for w in (self.chip_link, self.chip_net, self.chip_live, self.batt): self.title_box.addWidget(w); self.title_box.addSpacing(8)
+        main.addLayout(self.title_box)
+        self.ring_timer = QTimer(self); self.ring_timer.setSingleShot(True); self.ring_timer.timeout.connect(self.ring_timeout); self.ringing = False
+        self.banner = CallBanner(self); main.addWidget(self.banner)
+        self.stack = QStackedWidget(); main.addWidget(self.stack, 1)
+        for b in (self.build_dialer, self.build_contacts, self.build_messages, self.build_notifs, self.build_files, self.build_settings, self.build_hub, self.build_devices, self.build_secure, self.build_photos): self.stack.addWidget(b())
+        self.live = QLabel(""); self.live.setTextFormat(Qt.TextFormat.RichText); self.live.setStyleSheet("color:#b9b4ff;font:600 13px 'Rajdhani';padding:2px 0;")
+        main.addWidget(self.live); self.state = {"link": None, "calls": None, "cam": False, "scr": False, "batt": None, "chg": False, "dbg": False}
+        self.msg = QLabel(""); self.msg.setObjectName("dim"); main.addWidget(self.msg); root.addLayout(main, 1)
+        self.fill_contacts(self.book.contacts); self.show_recents(); self.go(6); self.setup_keys(); self.setup_tray()
+        QTimer.singleShot(1500, self.first_run)
+        self.bridge = Bridge(); self.bridge.got.connect(self.on_signal); self.bridge.run.connect(lambda f: f()); self.start_monitor()
+        self.poll = QTimer(self); self.poll.timeout.connect(self.refresh_status); self.poll.start(4000); self.refresh_status()
+        self.cpoll = QTimer(self); self.cpoll.timeout.connect(self.poll_call); self.cpoll.start(2500); self.callbar_tick = QTimer(self); self.callbar_tick.timeout.connect(self.tick_call); self.callbar_tick.start(500)
+
+    def first_run(self):
+        """no saved phone link yet (and not a test run): open the setup wizard instead of leaving the user at a terminal"""
+        if core.DRYRUN or os.environ.get("QT_QPA_PLATFORM") == "offscreen": return
+        try:
+            from sentinellink import setup as SU
+            if SU.configured(): return
+        except ImportError: return
+        self.go(8); self.secure_page.open_wizard()
+
+    def setup_keys(self):
+        """Ctrl+1..4 pages, Esc clears the dialer, '/' focuses the page's search box, Ctrl+Enter sends (Enter dials/sends via returnPressed)."""
+        self.shortcuts = []
+        def add(seq, fn):
+            s = QShortcut(QKeySequence(seq), self); s.setContext(Qt.ShortcutContext.WindowShortcut); s.activated.connect(fn); self.shortcuts.append(s)
+        for i in range(6): add(f"Ctrl+{i + 1}", lambda i=i: self.go(i))
+        add("Ctrl+K", self.open_palette); add("Esc", self.key_escape); add("/", self.key_search); add("Ctrl+Return", self.key_send); add("Ctrl+Enter", self.key_send)
+
+    def open_palette(self):
+        self.palette = Palette(self); self.palette.show(); self.palette.q.setFocus()
+        self.palette.move(self.geometry().center() - self.palette.rect().center())
+
+    def open_locate(self):
+        if getattr(self, "locdlg", None) is not None and self.locdlg.isVisible(): self.locdlg.raise_(); return
+        self.locdlg = LocateDialog(self); self.locdlg.show()
+
+    def run_palette(self, r):
+        k, a = r["kind"], r["arg"]
+        if k == "call":
+            self.go(0); self.num.setText(a)
+            if QMessageBox.question(self, "Place call?", f"Call {self.book.name(a) or a}?") == QMessageBox.StandardButton.Yes: self.do_call()
+        elif k == "contact": self.go(1); self.q.setText(a)
+        elif k == "text":
+            num, text = a
+            if QMessageBox.question(self, "Send text?", f"Send to {self.book.name(num) or num}:\n\n{text}") != QMessageBox.StandardButton.Yes: self.say("Text cancelled.", False); return
+            self.offload(lambda: core.send_new(num, text), lambda r: self.say("Send failed" if isinstance(r, Exception) else ("Sent." if r[0] == 0 else "Send failed: " + r[1].strip()[:100]), (not isinstance(r, Exception)) and r[0] == 0))
+        elif k == "action":
+            if a == "clip": self.send_clip()
+            elif a == "mirror": self.do_mirror()
+            elif a == "files": self.go(4)
+            elif a == "find": self.do_find()
+            elif a == "locate": self.open_locate()
+            elif a.startswith("page"): self.go(int(a[4:]))
+            elif a.startswith("laptop_"):
+                ok, msg = K.run(a)          # all palette-reachable laptop_* actions are risk="safe": no approval dialog needed
+                self.say(msg, ok)
+
+    def key_escape(self):
+        if self.stack.currentIndex() == 0: self.num.clear(); self.num.setFocus()
+        elif self.stack.currentIndex() == 1: self.q.clear()
+        elif self.stack.currentIndex() == 2: self.tsearch.clear()
+
+    def key_search(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit): fw.insert("/"); return        # typing a slash in a text box must still work
+        box = {0: self.num, 1: self.q, 2: self.tsearch}.get(self.stack.currentIndex())
+        if box is not None: box.setFocus(); box.selectAll()
+
+    def key_send(self):
+        i = self.stack.currentIndex()
+        if i == 0: self.do_call()
+        elif i == 2: self.send()
+        elif i == 3: self.notif_reply()
+
+    def go(self, i):
+        self.stack.setCurrentIndex(i)
+        tgt = -1 if i == 9 else i      # PHOTOS (9) has no nav button: reached from the PHONE page
+        for k, b in enumerate(self.nav): b.setChecked(k == tgt)
+        self.title.layout().itemAt(0).widget().setText(("DIALER", "PEOPLE", "MESSAGES", "ALERTS", "FILES", "SETTINGS", "SENTINEL", "DEVICES", "SECURITY", "PHONE PHOTOS")[i])
+        self.title.layout().itemAt(1).widget().setText(("Place a call", "Your contacts", "Texts from your phone", "Phone notifications", "Send and receive", "Preferences and quick replies", "Your phone at a glance", "Pairing and laptop commands", "Lock-screen unlock, codes and link health", "Recent pictures")[i])
+        if i == 4 and hasattr(self, "fstate"): self.files_refresh()
+        if i == 7 and hasattr(self, "dv_list"): self.dev_refresh()
+        if i == 9 and hasattr(self, "ph_list") and not self.ph_loaded: self.photos_load()
+        if i == 6 and hasattr(self, "hub_state"): self.refresh_header(core.link_up() if hasattr(core, "link_up") else True)
+
+    @property
+    def tabs(self): return self      # compat for --shot
+    def setCurrentIndex(self, i): self.go(i)
+
+    # ---------- dialer ----------
+    def build_dialer(self):
+        outer = QWidget(); ol = QVBoxLayout(outer); ol.setContentsMargins(0, 0, 0, 0); ol.setSpacing(8)
+        self.favstrip = FavStrip(); self.favstrip.picked.connect(lambda n: (self.num.setText(n), self.num.setFocus())); ol.addWidget(self.favstrip)
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0); ol.addWidget(w, 1)
+        pad = Panel("DIAL"); self.callbar = QWidget(); cb = QHBoxLayout(self.callbar); cb.setContentsMargins(0, 0, 0, 0)
+        self.calllbl = QLabel(""); self.calllbl.setStyleSheet(f"color:{GR};font-family:Orbitron;font-size:12px;letter-spacing:3px;"); self.wave = Wave(); cb.addWidget(self.calllbl); cb.addWidget(self.wave, 1)
+        self.callbar.hide(); pad.lay.addWidget(self.callbar)
+        self.num = QLineEdit(); self.num.setObjectName("readout"); self.num.setPlaceholderText("— — —"); self.num.setAlignment(Qt.AlignmentFlag.AlignCenter); self.num.textChanged.connect(self.on_num)
+        self.who = QLabel(""); self.who.setObjectName("dim"); self.who.setAlignment(Qt.AlignmentFlag.AlignCenter); self.who.setFixedHeight(22)
+        self.clipchip = Btn("", "ghost", 30); self.clipchip.clicked.connect(self.use_clip); self.clipchip.hide(); self.clip_num = None; pad.lay.addWidget(self.clipchip)
+        QApplication.clipboard().dataChanged.connect(self.check_clip); self.num.textChanged.connect(lambda _: self.check_clip())
+        pad.lay.addWidget(self.num); pad.lay.addWidget(self.who)
+        g = QGridLayout(); g.setSpacing(9)
+        for i, k in enumerate("123456789*0#"):
+            b = Key(k); b.clicked.connect(lambda _, k=k: (self.num.setText(self.num.text() + k), self.num.setFocus())); g.addWidget(b, i // 3, i % 3)
+        pad.lay.addLayout(g, 1)
+        r = QHBoxLayout(); bs = Btn("DEL", "ghost", 46); bs.clicked.connect(lambda: self.num.setText(self.num.text()[:-1])); self.call = Btn("CALL", "go", 46); self.call.clicked.connect(self.do_call)
+        end = Btn("END", "end", 46); end.clicked.connect(self.do_end); r.addWidget(bs); r.addWidget(self.call, 2); r.addWidget(end); pad.lay.addLayout(r)
+        self.sims = []; self.sim_idx = None; self.simbtn = Btn("SIM", "ghost", 34); self.simbtn.clicked.connect(self.toggle_sim); self.simbtn.hide(); pad.lay.addWidget(self.simbtn)
+        self.lap = QCheckBox("Talk on this laptop (mic + speakers)"); self.lap.setChecked(True); pad.lay.addWidget(self.lap)
+        self.num.returnPressed.connect(self.do_call); pad.setMaximumWidth(470)
+        rp = Panel("RECENT / MATCHES", GR); self.match = hud_list()
+        self.match.itemClicked.connect(lambda it: self.num.setText(it.data(Qt.ItemDataRole.UserRole))); self.match.itemActivated.connect(lambda it: self.num.setText(it.data(Qt.ItemDataRole.UserRole)))
+        rrow = QHBoxLayout(); cpb = Btn("COPY NUMBER", "ghost", 32); cpb.clicked.connect(self.copy_sel); fvb = Btn("ADD TO FAVOURITES", "ghost", 32); fvb.clicked.connect(self.fav_sel); rrow.addWidget(cpb); rrow.addWidget(fvb); rrow.addStretch(1)
+        rp.lay.addWidget(self.match, 1); bind_empty(self.match, "dial", "No recent calls", "Calls you place here are listed. Type a name or number to search your contacts."); rp.lay.addLayout(rrow)
+        l.addWidget(pad, 5); l.addWidget(rp, 6); self.favstrip.set(core.favs_load()); return outer
+
+    def check_clip(self):
+        n = core.clipboard_number(QApplication.clipboard().text()) if hasattr(self, "clipchip") else None
+        if n and core.key(n) != core.key(self.num.text()) and not self.num.text().strip():
+            self.clip_num = n; self.clipchip.setText("Dial " + n + " from clipboard?"); self.clipchip.show()
+        else: self.clip_num = None; self.clipchip.hide()
+
+    def use_clip(self):
+        if self.clip_num: self.num.setText(self.clip_num); self.num.setFocus()     # loads only; the user presses CALL
+
+    def sel_number(self):
+        it = self.match.currentItem(); return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+    def copy_sel(self):
+        n = self.sel_number()
+        if n: QApplication.clipboard().setText(n); self.say("Number copied to clipboard.", True)
+        else: self.say("Select a row first.", False)
+
+    def fav_sel(self):
+        n = self.sel_number()
+        if not n: self.say("Select a row first.", False); return
+        if core.favs_has(n): self.say("Already a favourite.", True); return
+        core.favs_toggle(self.book.name(n) or "", n); self.favstrip.set(core.favs_load()); self.say("Added to favourites.", True)
+
+    def show_recents(self):
+        self.match.clear()
+        for r in core.recents_load()[:30]:
+            d = datetime.datetime.fromtimestamp(r["ts"]).strftime("%d %b %H:%M") if r["ts"] else ""
+            self.match.addItem(mk_item(self.book.name(r["number"]) or r["number"], r["number"] if self.book.name(r["number"]) else "", d, 0, r["number"]))
+        self.offload(core.phone_calls, self._show_phone_calls, key="phonecalls")
+
+    def _show_phone_calls(self, rows):
+        """the phone's real call log under the local recents (only while the dial box is empty)"""
+        if isinstance(rows, Exception) or not rows or self.num.text().strip(): return
+        for r in rows[:25]:
+            d = datetime.datetime.fromtimestamp(r["ts"]).strftime("%d %b %H:%M") if r["ts"] else ""
+            who = r["name"] or self.book.name(r["number"]) or r["number"] or "unknown caller"
+            self.match.addItem(mk_item(who, "%s %s" % (r["kind"], ("%ds" % r["dur"]) if r["dur"] else "").strip(), d, 0, r["number"]))
+
+    def on_num(self, t):
+        self.who.setText(self.book.name(t) or ""); self.match.clear()
+        if not t.strip(): self.show_recents(); return
+        if len(t) >= 2:
+            for c in self.book.search(t)[:30]:
+                for n in c["numbers"][:2]: self.match.addItem(mk_item(c["name"], n, "", 0, n))
+
+    # SIM chip: labels come from the phone's GET /sims; click flips the default (POST /sim) and dial passes it along
+    def load_sims(self):
+        def work():
+            try:
+                import sentinellink_client as u; c = u.Client.from_config(); r = c.sims() if c else ([], None)
+            except Exception: r = ([], None)
+            self.bridge.got.emit("sims", {"sims": r[0], "default": r[1]})
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_sims(self, sims, default):
+        self.sims = sims if len(sims) > 1 else []
+        idx = [s["index"] for s in self.sims]
+        self.sim_idx = default if default in idx else (idx[0] if idx else None)
+        want = self.settings.get("default_sim")
+        if want in idx and want != self.sim_idx: self.sim_idx = want; self.push_sim(want)
+        self.show_sim(); self.fill_sim_setting()
+
+    def show_sim(self):
+        cur = next((s for s in self.sims if s["index"] == self.sim_idx), None)
+        self.simbtn.setVisible(bool(cur)); self.simbtn.setText("SIM: " + cur["label"].upper() if cur else "SIM")
+
+    def toggle_sim(self):
+        if len(self.sims) < 2: return
+        idx = [s["index"] for s in self.sims]; new = idx[(idx.index(self.sim_idx) + 1) % len(idx)] if self.sim_idx in idx else idx[0]
+        self.push_sim(new)
+
+    def push_sim(self, new):
+        def work():
+            try:
+                import sentinellink_client as u; ok = u.Client.from_config().set_sim(new)
+            except Exception: ok = False
+            self.bridge.got.emit("simset", {"index": new, "ok": ok})
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_call(self):
+        n = self.num.text().strip(); sim = self.sim_idx if self.sims else None; lap = self.lap.isChecked()
+        if not n: return self.say("Type a number first.", False)
+        if "dial" in getattr(self, "_busy", ()): return self.say("Still dialing the previous call: wait for it to finish.", False)
+        self.say("Calling...", True)
+        def done(r):
+            if isinstance(r, Exception): return self.say(f"Call failed: {r}"[:140], False)
+            ok, how, m = r; self.say(m, ok)
+            if ok and how != "dryrun": core.recents_add(n); self.show_recents()
+            if ok and lap and how == "share": QTimer.singleShot(2500, lambda: self.offload(core.take_audio))
+        self.offload(lambda: core.dial(n, sim), done, key="dial")
+
+    def do_end(self):
+        self.offload(core.hangup, lambda r: self.say("Call ended." if r is True else "Could not end the call from here (Sentinel not answering). Use the phone.", True), key="hangup")
+
+    # live call state from the Sentinel server (off the UI thread)
+    def poll_call(self):
+        if not self.was_up: return
+        def work():
+            try:
+                import sentinellink_client as u; c = u.Client.from_config(); s = c.call_state() if c else None
+            except Exception: s = None
+            self.bridge.got.emit("call", {"state": s})
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_call(self, s):
+        self.state_toasts(self.watch.call(s, time.time()))
+        active = bool(s) and s not in ("idle", "unknown", "ringing")
+        if active and self.call_since is None: self.call_since = time.time()
+        if not active: self.call_since = None
+        self.call_state = s if active else None; self.callbar.setVisible(active); self.tick_call()
+        ringing = s == "ringing"
+        if ringing:
+            label, num = "INCOMING CALL", ""
+            for n in reversed(list(self.notifs.values())):       # KDE Connect shows the caller as a phone notification
+                blob = f'{n.get("title", "")} {n.get("text", "")}'
+                if re.search(r"incoming|ringing|calling", blob, re.I):
+                    label = core.caller_label(n.get("title", ""), n.get("text", ""), self.book).upper()[:60]; m = re.search(r"\+?\d[\d ()\-.]{5,}\d", blob); num = re.sub(r"[^\d+]", "", m.group(0)) if m else ""; break
+            self.banner.lbl.setText(label); self.banner.number = num
+        if ringing != self.banner.isVisible(): self.banner.setVisible(ringing)
+        if not hasattr(self, "callpop"): self.callpop = CallPopup(self)
+        if ringing:
+            if not getattr(self, "_was_ringing", False) or not self.callpop.isVisible(): self.callpop.present(self.banner.lbl.text())
+        else: self.callpop.hide()
+        self._was_ringing = ringing
+
+    def _client(self):
+        import sentinellink_client as u; return u.Client.from_config()
+
+    def offload(self, work, done=None, key=None):
+        """Run work() off the UI thread; done(result_or_exception) runs back on the UI thread. NOTHING that talks to the phone,
+        D-Bus, adb or the phone's file mount may run on the UI thread: one stall there freezes the whole window.
+        key = at most one in-flight job of that name (periodic polls never stack up behind a stalled call)."""
+        if not hasattr(self, "_busy"): self._busy = set()
+        if key and key in self._busy: return
+        if key: self._busy.add(key)
+        def run():
+            try: r = work()
+            except Exception as e: r = e
+            def fin():
+                if key: self._busy.discard(key)
+                if done:
+                    try: done(r)
+                    except Exception as e: sys.stderr.write("offload done(): %r\n" % (e,))
+            try: self.bridge.run.emit(fin)
+            except Exception: pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def say_r(self, r, okmsg=None, failmsg="Failed"):
+        """say() for a (ok, msg) result or an exception from offload()"""
+        if isinstance(r, Exception): return self.say(f"{failmsg}: {r}"[:140], False)
+        ok, m = r[0], r[-1]; self.say(okmsg if (ok and okmsg) else m, ok)
+
+    def _bg(self, fn, ok_msg, fail_msg):
+        def run():
+            try: fn(); self.bridge.got.emit("say", {"t": ok_msg, "ok": True})
+            except Exception as e: self.bridge.got.emit("say", {"t": f"{fail_msg}: {e}"[:140], "ok": False})
+        threading.Thread(target=run, daemon=True).start()
+
+    def answer_laptop(self):
+        def fn():
+            home = os.path.expanduser("~/.local/bin/call-to-laptop")
+            subprocess.run([home, "take"], timeout=40, check=True); subprocess.run([home, "answer"], timeout=15, check=True)
+        self._bg(fn, "Answered on the laptop.", "Could not answer here"); self._hide_call_ui()
+
+    def _hide_call_ui(self):
+        self.banner.hide()
+        if hasattr(self, "callpop"): self.callpop.hide()
+
+    def answer_phone(self):
+        self._bg(lambda: self._client().answer(), "Answered (call stays on the phone).", "Could not answer"); self._hide_call_ui()
+
+    def reject_call(self, text=None):
+        num = self.banner.number
+        def fn():
+            self._client().hangup()
+            if text and num: core.send_new(num, text)
+        self._bg(fn, "Call rejected." + (" Text sent." if text and num else (" (no number known: no text sent)" if text else "")), "Could not reject"); self._hide_call_ui()
+
+    def tick_call(self):
+        if getattr(self, "call_state", None) and self.call_since:
+            d = int(time.time() - self.call_since); self.calllbl.setText(f"{str(self.call_state).upper()}  {d // 60:02d}:{d % 60:02d}")
+
+    # ---------- contacts ----------
+    def build_contacts(self):
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0)
+        lp = Panel("CONTACTS"); self.q = QLineEdit(); self.q.setPlaceholderText("search name or number"); self.q.textChanged.connect(lambda t: self.fill_contacts(self.book.search(t)))
+        self.clist = hud_list(); bind_empty(self.clist, "people", "No contacts", "Contacts load from the phone when it is linked."); self.clist.setUniformItemSizes(False); self.clist.currentRowChanged.connect(self.contact_row); self.ccount = QLabel(""); self.ccount.setObjectName("dim")
+        self.rail = QVBoxLayout(); self.rail.setSpacing(0); self.rail.setContentsMargins(0, 0, 0, 0); self.rail_pos = {}
+        lrow = QHBoxLayout(); lrow.setSpacing(4); lrow.addWidget(self.clist, 1); lrow.addLayout(self.rail)
+        lp.lay.addWidget(self.q); lp.lay.addLayout(lrow, 1); lp.lay.addWidget(self.ccount)
+        rp = Panel("PROFILE", GR); top = QHBoxLayout(); self.cav = Avatar(92); top.addWidget(self.cav); tl = QVBoxLayout(); self.cname = QLabel(""); self.cname.setObjectName("big"); self.cname.setWordWrap(True); tl.addStretch(1); tl.addWidget(self.cname); tl.addStretch(1); top.addLayout(tl, 1)
+        rp.lay.addLayout(top); rp.lay.addSpacing(10); self.cnums = QVBoxLayout(); self.cnums.setSpacing(8); rp.lay.addLayout(self.cnums); rp.lay.addStretch(1)
+        l.addWidget(lp, 5); l.addWidget(rp, 6); detail_empty(rp, self.clist, "people", "Pick a contact", "Select someone on the left to see their numbers, call or text them."); return w
+
+    def fill_contacts(self, cs):
+        seen, uniq = set(), []
+        for c in cs:
+            k = (c["name"], tuple(c["numbers"]))
+            if k not in seen: seen.add(k); uniq.append(c)
+        cs = uniq; self.cshown = cs[:2000]; self.clist.clear(); self.crow = {}; self.rail_pos = {}
+        for kind, v in core.sectioned(self.cshown):
+            if kind == "hdr":
+                it = mk_item(v, "", "", 0, None); it.setData(R_HDR, True); it.setFlags(Qt.ItemFlag.NoItemFlags); self.rail_pos[v] = self.clist.count(); self.clist.addItem(it)
+            else:
+                c = self.cshown[v]; self.crow[self.clist.count()] = v; self.clist.addItem(mk_item(c["name"], c["numbers"][0] if c["numbers"] else "", "", 0, v))
+        self.fill_rail(); self.ccount.setText(f"{len(cs)} contacts" + (" (showing first 2000)" if len(cs) > 2000 else "")); self.show_contact(-1)
+
+    def fill_rail(self):
+        while self.rail.count():
+            it = self.rail.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        for L in self.rail_pos:
+            b = QPushButton(L); b.setFixedSize(18, 16); b.setCursor(Qt.CursorShape.PointingHandCursor); b.setFlat(True)
+            b.setStyleSheet(f"QPushButton{{color:{CY};font-family:Orbitron;font-size:9px;border:none;padding:0;}}QPushButton:hover{{color:{GR};}}")
+            b.clicked.connect(lambda _, L=L: self.clist.scrollToItem(self.clist.item(self.rail_pos[L]), QListWidget.ScrollHint.PositionAtTop)); self.rail.addWidget(b)
+        self.rail.addStretch(1)
+
+    def contact_row(self, row): self.show_contact(self.crow.get(row, -1))
+
+    def show_contact(self, row):
+        while self.cnums.count():
+            it = self.cnums.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        if not (0 <= row < len(self.cshown)): self.cname.setText(""); self.cav.set(""); return
+        c = self.cshown[row]; self.cname.setText(c["name"]); self.cav.set(c["name"])
+        for n in c["numbers"]:
+            r = QHBoxLayout(); lab = QLabel(n); lab.setStyleSheet("font-family:Orbitron;font-size:15px;letter-spacing:2px;"); b1 = Btn("CALL", "go", 34); b2 = Btn("MESSAGE", "ghost", 34)
+            b1.clicked.connect(lambda _, n=n: (self.num.setText(n), self.go(0), self.do_call()))
+            b2.clicked.connect(lambda _, n=n, nm=c["name"]: self.compose_new(n, nm))
+            fv = Btn("UNFAVOURITE" if core.favs_has(n) else "FAVOURITE", "ghost", 34); fv.clicked.connect(lambda _, n=n, nm=c["name"], fv=fv: self.toggle_fav(nm, n, fv))
+            r.addWidget(lab, 1); r.addWidget(fv); r.addWidget(b1); r.addWidget(b2); box = QWidget(); box.setLayout(r); self.cnums.addWidget(box)
+
+    def toggle_fav(self, name, number, btn):
+        on = core.favs_toggle(name, number); btn.setText("UNFAVOURITE" if on else "FAVOURITE"); btn.updateGeometry(); self.favstrip.set(core.favs_load()); self.say("Added to favourites." if on else "Removed from favourites.", True)
+
+    # ---------- messages ----------
+    def build_messages(self):
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0)
+        lp = Panel("THREADS"); self.tsearch = QLineEdit(); self.tsearch.setPlaceholderText("search threads (name, number, text)"); self.tsearch.setClearButtonEnabled(True); self.tsearch.textChanged.connect(lambda _: self.redraw_threads()); lp.lay.addWidget(self.tsearch); self.tlist = hud_list(); bind_empty(self.tlist, "text", "No conversations", "Texts from your phone appear here. Press REFRESH to ask the phone for them."); self.tlist.currentItemChanged.connect(self.open_thread)
+        rf = Btn("REFRESH", "ghost", 36); rf.clicked.connect(lambda: (self.offload(core.request_threads), self.say("Asked the phone for conversations…", True))); nw = Btn("NEW", "go", 36); nw.clicked.connect(lambda: self.compose_new("", ""))
+        row = QHBoxLayout(); row.addWidget(rf); row.addWidget(nw); lp.lay.addWidget(self.tlist, 1); lp.lay.addLayout(row)
+        rp = Panel("CONVERSATION", GR); head = QHBoxLayout(); self.hav = Avatar(44); self.hname = QLabel(""); self.hname.setObjectName("big"); self.hname.setStyleSheet("font-size:16px;")
+        self.hcall = Btn("CALL", "go", 32); self.hcall.clicked.connect(self.call_thread); self.hcall.hide(); head.addWidget(self.hav); head.addWidget(self.hname, 1); head.addWidget(self.hcall); rp.lay.addLayout(head)
+        self.view = Chat(); rp.lay.addWidget(self.view, 1)
+        self.box = QLineEdit(); self.box.setPlaceholderText("type a message, Enter to send"); self.box.returnPressed.connect(self.send)
+        self.drafts = {}; self.qrow = QHBoxLayout(); self.qrow.setSpacing(6); rp.lay.addLayout(self.qrow); self.qr_show()
+        sb = Btn("SEND", "go", 40); sb.clicked.connect(self.send); qs = Btn("SAVE AS QUICK REPLY", "ghost", 40); qs.clicked.connect(self.qr_save); br = QHBoxLayout(); br.addWidget(self.box, 1); br.addWidget(qs); br.addWidget(sb); rp.lay.addLayout(br)
+        l.addWidget(lp, 4); l.addWidget(rp, 7); detail_empty(rp, self.tlist, "text", "Pick a conversation", "Select a thread on the left to read it and reply."); return w
+
+    def qr_show(self):
+        while self.qrow.count():
+            it = self.qrow.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        for t in self.settings["quick_replies"]:
+            b = Btn(t if len(t) <= 28 else t[:27] + "…", "ghost", 28); b.setToolTip(t + "\n(click to insert; right-click to delete)"); b.clicked.connect(lambda _, t=t: (self.box.setText(t), self.box.setFocus()))
+            b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu); b.customContextMenuRequested.connect(lambda _, t=t: self.qr_del(t)); self.qrow.addWidget(b)
+        self.qrow.addStretch(1)
+
+    def qr_store(self, lst):
+        self.settings["quick_replies"] = lst
+        if not core.DRYRUN: core.settings_save(self.settings)
+        self.qr_show()
+
+    def qr_save(self):
+        t = self.box.text().strip()
+        if not t: self.say("Type a message first, then save it as a quick reply.", False); return
+        self.qr_store(core.quick_add(self.settings["quick_replies"], t)); self.say("Quick reply saved.", True)
+
+    def qr_del(self, t): self.qr_store([x for x in self.settings["quick_replies"] if x != t]); self.say("Quick reply removed.", True)
+
+    def call_thread(self):
+        c = self.convs.get(self.cur)
+        if c and c["addresses"]: self.num.setText(c["addresses"][0]); self.go(0); self.do_call()
+
+    def title_for(self, conv):
+        names = [self.book.name(a) or a for a in conv["addresses"]]; return ", ".join(names) or "(unknown)"
+
+    def start_monitor(self):
+        self.mon = QProcess(self); self.mon.setProgram("busctl")
+        self.mon.setArguments(["--user", "monitor", "--json=short", "--match", "type='signal',interface='org.kde.kdeconnect.device.conversations'",
+                               "--match", f"type='signal',interface='{core.NIF}'", "--match", f"type='signal',interface='{core.BIF}'"])
+        self.buf = b""; self.mon.readyReadStandardOutput.connect(self.read_mon); self.mon.start()
+
+    def read_mon(self):
+        self.buf += bytes(self.mon.readAllStandardOutput())
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1); txt = line.decode(errors="replace"); r = core.monitor_line_to_message(txt)
+            if r and r[1] is not None: self.bridge.got.emit(r[0], r[1])
+            b = core.battery_monitor_line(txt)
+            if b: self.bridge.got.emit("battery", b)
+            n = core.notification_monitor_line(txt)
+            if n: self.bridge.got.emit("nif:" + n[0], {"id": n[1]})
+
+    def on_signal(self, member, p):
+        if member == "say": return self.say(p["t"], p["ok"])
+        if member == "photos":
+            self.ph_list.clear(); self.ph_items = []
+            if not p["ok"]: self.ph_state.setText(p["r"]); self.ph_loaded = False; return
+            self.ph_state.setText(f"{len(p['r'])} recent photos. Double-click to open."); 
+            for ph in p["r"]:
+                it = QListWidgetItem(ph["name"]); it.setData(Qt.ItemDataRole.UserRole, ph["path"]); it.setSizeHint(QSize(170, 190)); self.ph_list.addItem(it)
+            return
+        if member == "thumb":
+            it = self.ph_list.item(p["i"])
+            if it: it.setIcon(QIcon(QPixmap.fromImage(p["img"])))
+            return
+        if member == "call": return self.set_call(p.get("state"))
+        if member == "sims": return self.set_sims(p.get("sims", []), p.get("default"))
+        if member == "simset":
+            if p.get("ok"): self.sim_idx = p["index"]; self.show_sim()
+            else: self.say("Could not switch SIM.", False)
+            return
+        if member == "battery": return self.set_batt(core.battery_text(p))
+        if member.startswith("nif:"): return self.on_notif_signal(member[4:], p.get("id"))
+        if member in ("conversationCreated", "conversationUpdated"):
+            known = set(self.convs.get(p["thread"], {}).get("msgs", {}))
+            c = self.convs.setdefault(p["thread"], {"addresses": p["addresses"], "msgs": {}})
+            if p["addresses"]: c["addresses"] = p["addresses"]
+            if (not self.isVisible() or self.isMinimized()) and self.settings["notifications"]:
+                t = core.toast_for(known, p, self.title_for(c), int(time.time() * 1000))
+                if t: self.show_toast(p["thread"], *t)
+            c["msgs"][p["uid"]] = p; self.redraw_threads()
+            if self.cur == p["thread"]: self.draw_thread()
+        elif member == "conversationRemoved": self.convs.pop(p["thread"], None); self.redraw_threads()
+
+    def redraw_threads(self):
+        keep = self.cur; self.tlist.blockSignals(True); self.tlist.clear()
+        for tid, c in sorted(self.convs.items(), key=lambda kv: -max((m["date"] for m in kv[1]["msgs"].values()), default=0)):
+            last = max(c["msgs"].values(), key=lambda m: m["date"]) if c["msgs"] else None
+            title = self.title_for(c)
+            if not core.thread_matches(c, self.tsearch.text(), title): continue
+            un = core.thread_unread(c["msgs"].values())
+            if len(set(c["addresses"])) > 1: title = "◈ " + title
+            it = mk_item(title, core.display_body(last)[:80] if last else "", fmt_time(last["date"]) if last else "", un, tid); self.tlist.addItem(it)
+            if tid == keep: self.tlist.setCurrentItem(it)
+        self.tlist.blockSignals(False); self.nav[2].badge = core.unread_total(self.convs); self.nav[2].update()
+        if keep is None and self.tlist.count(): self.tlist.setCurrentRow(0)
+
+    def open_thread(self, it, _=None):
+        if not it: return
+        if self.cur is not None:                                    # per-thread drafts, in memory only
+            if self.box.text().strip(): self.drafts[self.cur] = self.box.text()
+            else: self.drafts.pop(self.cur, None)
+        self.cur = it.data(Qt.ItemDataRole.UserRole); self.offload(lambda c=self.cur: core.request_thread(c)); self.box.setText(self.drafts.get(self.cur, ""))
+        c = self.convs.get(self.cur)
+        if c and core.mark_thread_read(c["msgs"].values()): self.redraw_threads()   # local only: KDE Connect has no mark-read call
+        self.draw_thread()
+
+    def draw_thread(self):
+        c = self.convs.get(self.cur); self.view.clear()
+        if not c: return
+        name = self.title_for(c); self.hname.setText(name); self.hav.set(name); self.hcall.show(); last_day = None
+        for m in sorted(c["msgs"].values(), key=lambda m: m["date"])[-250:]:
+            d = datetime.datetime.fromtimestamp(m["date"] / 1000).date()
+            if d != last_day:
+                last_day = d; lb = QLabel(d.strftime("%d %b %Y").upper()); lb.setObjectName("day"); self.view.add(lb)
+            self.view.add(Bubble(core.display_body(m), fmt_time(m["date"]), m["type"] == 2, None if m["type"] == 2 else core.find_otp(m.get("body")), self.copy_code), m["type"] == 2)
+        self.view.bottom()
+
+    def copy_code(self, code):
+        QApplication.clipboard().setText(code); self.say("Code copied to clipboard.", True)
+
+    def send(self):
+        t = self.box.text().strip()
+        if not t or self.cur is None: return
+        cur = self.cur
+        def done(r):
+            ok = (not isinstance(r, Exception)) and r[0] == 0
+            self.say("Sent." if ok else ("Send failed: " + (r[1].strip()[:100] if not isinstance(r, Exception) else str(r)[:100])), ok)
+            if ok and self.cur == cur: self.box.clear(); self.drafts.pop(cur, None)
+        self.offload(lambda: core.reply(cur, t), done)
+
+    def compose_new(self, number, name):
+        number, ok = QInputDialog.getText(self, "New message", "To (number):", text=number)
+        if not ok or not number.strip(): return
+        text, ok = QInputDialog.getMultiLineText(self, "New message", f"Message to {self.book.name(number) or number}:")
+        if not ok or not text.strip(): return
+        nn, tt = number.strip(), text.strip()
+        self.offload(lambda: core.send_new(nn, tt), lambda r: self.say("Send failed" if isinstance(r, Exception) else ("Sent." if r[0] == 0 else "Send failed: " + r[1].strip()[:100]), (not isinstance(r, Exception)) and r[0] == 0))
+
+    # ---------- notifications ----------
+    def build_notifs(self):
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0)
+        lp = Panel("PHONE ALERTS"); self.nlist = hud_list(); bind_empty(self.nlist, "bell", "No alerts", "Notifications from the phone show up here. Pin the ones you want to keep."); self.nlist.currentItemChanged.connect(lambda *_: self.sel_notif()); rf = Btn("REFRESH", "ghost", 36); rf.clicked.connect(self.load_notifs); lp.lay.addWidget(self.nlist, 1); lp.lay.addWidget(rf)
+        rp = Panel("DETAIL", GR); self.napp = QLabel(""); self.napp.setStyleSheet(f"color:{AM};font-family:Orbitron;font-size:11px;letter-spacing:3px;"); self.ntitle = QLabel(""); self.ntitle.setObjectName("big"); self.ntitle.setWordWrap(True)
+        self.nbody = QLabel(""); self.nbody.setWordWrap(True); self.nbody.setAlignment(Qt.AlignmentFlag.AlignTop); self.nbody.setStyleSheet("font-size:17px;")
+        self.nreply = QLineEdit(); self.nreply.setPlaceholderText("reply (if the notification supports it), Enter to send"); self.nreply.returnPressed.connect(self.notif_reply)
+        self.ndis = Btn("DISMISS", "end", 38); self.ndis.clicked.connect(self.notif_dismiss); self.npin = Btn("PIN", "ghost", 38); self.npin.clicked.connect(self.notif_pin)
+        row = QHBoxLayout(); row.addWidget(self.nreply, 1); row.addWidget(self.npin); row.addWidget(self.ndis)
+        rp.lay.addWidget(self.napp); rp.lay.addWidget(self.ntitle); rp.lay.addWidget(self.nbody, 1); rp.lay.addLayout(row)
+        l.addWidget(lp, 5); l.addWidget(rp, 6); detail_empty(rp, self.nlist, "bell", "Pick an alert", "Select a notification to read it, reply, pin or dismiss."); return w
+
+    def load_notifs(self):
+        def done(r):
+            if isinstance(r, Exception): return
+            self.notifs = {n["id"]: n for n in r}; self.redraw_notifs()
+        self.offload(core.active_notifications, done, key="notifs")
+
+    def on_notif_signal(self, member, nid):
+        if member == "allNotificationsRemoved": self.notifs.clear()
+        elif member == "notificationRemoved": self.notifs.pop(nid, None)
+        elif nid:
+            is_new = nid not in self.notifs
+            n = core.get_notification(nid)
+            if n:
+                self.notifs[n["id"]] = n
+                if is_new and (not self.isVisible() or self.isMinimized()) and self.settings["notifications"]: self.show_notif_toast(n)
+        self.redraw_notifs()
+
+    def show_notif_toast(self, n):
+        if getattr(self, "ntoast", None): self.ntoast.close()
+        def reply(): self.show_window(); self.go(3); self.nlist.setCurrentRow(0)
+        def dismiss():
+            if n["dismissable"]: core.dismiss_notification(n["id"])
+        self.ntoast = NotifToast(n, reply, dismiss); self.ntoast.show()
+
+    def redraw_notifs(self):
+        cur = self.cur_notif_id(); self.nlist.blockSignals(True); self.nlist.clear()
+        for p in core.pins_load():          # pinned snapshots first; they stay after the phone dismisses the original
+            it = mk_item(p["title"] or p["app"] or "?", p["text"][:90], "PINNED", 0, "pin:" + p["key"]); self.nlist.addItem(it)
+            if "pin:" + p["key"] == cur: self.nlist.setCurrentItem(it)
+        for n in reversed(list(self.notifs.values())):
+            it = mk_item(n["title"] or n["app"] or "?", n["text"][:90], (n["app"] or "")[:14], 0, n["id"]); self.nlist.addItem(it)
+            if n["id"] == cur: self.nlist.setCurrentItem(it)
+        self.nlist.blockSignals(False); self.nav[3].badge = len(self.notifs); self.nav[3].update(); self.sel_notif()
+
+    def cur_notif_id(self):
+        it = self.nlist.currentItem(); return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+    def sel_notif(self):
+        cid = self.cur_notif_id(); pinned = isinstance(cid, str) and cid.startswith("pin:")
+        n = next((p for p in core.pins_load() if "pin:" + p["key"] == cid), None) if pinned else self.notifs.get(cid)
+        self.napp.setText((n["app"] or "").upper() if n else ""); self.ntitle.setText(n["title"] if n else ""); self.nbody.setText(n["text"] if n else "")
+        self.nreply.setEnabled(bool(n and not pinned and n["reply_id"])); self.ndis.setEnabled(bool(n and not pinned and n["dismissable"]))
+        self.npin.setEnabled(bool(n)); self.npin.setText("UNPIN" if n and core.pin_has(n) else "PIN")
+
+    def notif_pin(self):
+        cid = self.cur_notif_id(); pinned = isinstance(cid, str) and cid.startswith("pin:")
+        n = next((p for p in core.pins_load() if "pin:" + p["key"] == cid), None) if pinned else self.notifs.get(cid)
+        if not n: return
+        if core.pin_has(n): core.pin_remove(n); self.say("Unpinned.", True)
+        else:
+            ok, why = core.pin_add(n); self.say("Pinned." if ok else "Not pinned: verification codes are never stored.", ok)
+        self.redraw_notifs()
+
+    def notif_dismiss(self):
+        nid = self.cur_notif_id()
+        if nid: rc, o = core.dismiss_notification(nid); self.say("Dismissed." if rc == 0 else "Dismiss failed: " + o.strip()[:100], rc == 0)
+
+    def notif_reply(self):
+        n = self.notifs.get(self.cur_notif_id()); t = self.nreply.text().strip()
+        if not (n and n["reply_id"] and t): return
+        rc, o = core.reply_notification(n["reply_id"], t); self.say("Reply sent." if rc == 0 else "Reply failed: " + o.strip()[:100], rc == 0)
+        if rc == 0: self.nreply.clear()
+
+    # ---------- header: find phone / media / battery ----------
+    def do_find(self):
+        # the Sentinel phone app toggles: first press rings, second press stops
+        def done(r):
+            if isinstance(r, Exception) or not r[0]: return self.say_r(r)
+            self.ringing = not self.ringing; self.fb.set_state("Find phone", "Ringing · click to stop" if self.ringing else "Ring it, click again to stop", "end" if self.ringing else "ghost")
+            self.say("Phone is ringing. Press STOP RINGING to silence it." if self.ringing else "Stopped.", True)
+            if self.ringing: self.ring_timer.start(60000)
+            else: self.ring_timer.stop()
+        self.offload(lambda: K.run("find"), done, key="find")
+
+    # ---------- files page ----------
+    def build_files(self):
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0)
+        left = Panel("PHONE FILES", CY); self.fstate = QLabel(""); self.fstate.setObjectName("dim"); self.fstate.setWordWrap(True); left.lay.addWidget(self.fstate)
+        self.fopen = Btn("OPEN PHONE STORAGE", "go", 44); self.fopen.clicked.connect(self.files_open); left.lay.addWidget(self.fopen)
+        self.fsend = Btn("SEND FILES...", "ghost", 44); self.fsend.clicked.connect(self.files_pick); left.lay.addWidget(self.fsend)
+        hint = QLabel("You can also drop files anywhere on the window."); hint.setObjectName("dim"); left.lay.addWidget(hint)
+        left.lay.addSpacing(10); t = QLabel("SEND TEXT OR LINK"); t.setObjectName("day"); left.lay.addWidget(t)
+        self.ftext = QLineEdit(); self.ftext.setPlaceholderText("Paste text or a link for the phone"); self.ftext.returnPressed.connect(self.files_text); left.lay.addWidget(self.ftext)
+        self.ftbtn = Btn("SEND TO PHONE", "ghost", 40); self.ftbtn.clicked.connect(self.files_text); left.lay.addWidget(self.ftbtn); left.lay.addStretch(1)
+        right = Panel("RECENT TRANSFERS", GR); self.flist = hud_list(); right.lay.addWidget(self.flist, 1)
+        bind_empty(self.flist, "send", "Nothing sent yet", "Files and text you send to the phone are listed here (names only). Drop files anywhere on this window to send them.")
+        l.addWidget(left, 5); l.addWidget(right, 6); self.files_refresh(); return w
+
+    def files_refresh(self):
+        if not hasattr(self, "bridge"): return self.files_apply("offline")
+        self.offload(core.storage_state, lambda r: self.files_apply("offline" if isinstance(r, Exception) else r), key="storage")
+
+    def files_apply(self, st):
+        on = st != "offline"
+        self.fstate.setText({"offline": "Phone offline: storage and sending are unavailable.", "unmounted": "Phone online. Storage is not mounted yet; OPEN will mount it.", "mounted": "Phone storage is mounted."}[st])
+        for b in (self.fopen, self.fsend, self.ftbtn): b.setEnabled(on or core.DRYRUN)
+        self.flist.clear()
+        for t in core.transfers_load():
+            it = mk_item(t["name"], "text" if t.get("kind") == "text" else "file", fmt_time(int(t.get("ts", 0) * 1000))); self.flist.addItem(it)
+        pass
+
+    def files_open(self):
+        self.say("Opening phone storage...", True)
+        def run():
+            ok, m = core.open_storage(); self.bridge.got.emit("say", {"t": m, "ok": ok})
+        threading.Thread(target=run, daemon=True).start()
+
+    def files_pick(self):
+        from PyQt6.QtWidgets import QFileDialog
+        ps, _ = QFileDialog.getOpenFileNames(self, "Send files to phone")
+        if ps: self.send_files(ps)
+
+    def files_text(self):
+        t = self.ftext.text().strip()
+        if not t: self.say("Type or paste something to send.", False); return
+        def done(r):
+            self.say_r(r)
+            if not isinstance(r, Exception) and r[0] and not core.DRYRUN: core.transfers_add([core.text_label(t)], "text"); self.ftext.clear(); self.files_refresh()
+        self.offload(lambda: K.run("clip", text=t), done)
+
+    # ---------- settings page ----------
+    def build_settings(self):
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0)
+        left = Panel("REJECT TEXTS", CY); h = QLabel("Quick replies offered by REJECT + TEXT on an incoming call. Empty rows are ignored."); h.setObjectName("dim"); h.setWordWrap(True); left.lay.addWidget(h)
+        self.rt_edits = []
+        for i in range(core.REJECT_MAX):
+            e = QLineEdit(); e.setMaxLength(core.REJECT_LEN); e.setPlaceholderText(f"Reply {i + 1}"); left.lay.addWidget(e); self.rt_edits.append(e)
+        rb = Btn("RESET TO DEFAULTS", "ghost", 36); rb.clicked.connect(self.settings_reset_texts); left.lay.addWidget(rb)
+        qh = QLabel("QUICK REPLIES (chips under a thread; the newest one you send is added automatically)"); qh.setObjectName("day"); qh.setWordWrap(True); left.lay.addSpacing(6); left.lay.addWidget(qh)
+        self.qr_edits = []
+        for i in range(4):
+            e = QLineEdit(); e.setMaxLength(core.QUICK_LEN); e.setPlaceholderText(f"Quick reply {i + 1}"); left.lay.addWidget(e); self.qr_edits.append(e)
+        left.lay.addStretch(1)
+        right = Panel("PREFERENCES", GR)
+        self.set_notif = QCheckBox("Toast for new texts while the window is hidden"); right.lay.addWidget(self.set_notif)
+        self.set_auto = QCheckBox("Start with login"); right.lay.addWidget(self.set_auto)
+        t = QLabel("LOW BATTERY ALERT BELOW (%)"); t.setObjectName("day"); right.lay.addWidget(t)
+        self.set_lowb = QLineEdit(); self.set_lowb.setMaxLength(3); self.set_lowb.setPlaceholderText("20 (0 = off)"); right.lay.addWidget(self.set_lowb)
+        t = QLabel("DEFAULT SIM"); t.setObjectName("day"); right.lay.addWidget(t)
+        self.set_simbtn = Btn("PHONE DEFAULT", "ghost", 40); self.set_simbtn.clicked.connect(self.settings_cycle_sim); right.lay.addWidget(self.set_simbtn)
+        self.set_sim_note = QLabel(""); self.set_sim_note.setObjectName("dim"); self.set_sim_note.setWordWrap(True); right.lay.addWidget(self.set_sim_note)
+        right.lay.addSpacing(8); sb = Btn("SAVE SETTINGS", "go", 44); sb.clicked.connect(self.settings_save); right.lay.addWidget(sb); right.lay.addStretch(1)
+        l.addWidget(left, 6); l.addWidget(right, 5); self.settings_show(); return w
+
+    def settings_show(self):
+        s = self.settings
+        for i, e in enumerate(self.rt_edits): e.setText(s["reject_texts"][i] if i < len(s["reject_texts"]) else "")
+        qr = s["quick_replies"]
+        for i, e in enumerate(self.qr_edits): e.setText(qr[i] if i < len(qr) else "")
+        self.set_notif.setChecked(s["notifications"]); self.set_auto.setChecked(core.autostart_is_on() if not core.DRYRUN else s["autostart"])
+        self.set_lowb.setText(str(s["low_battery"])); self.set_sim_pick = s["default_sim"]; self.fill_sim_setting()
+
+    def settings_reset_texts(self):
+        for i, e in enumerate(self.rt_edits): e.setText(core.DEFAULT_REJECT_TEXTS[i] if i < len(core.DEFAULT_REJECT_TEXTS) else "")
+
+    def fill_sim_setting(self):
+        if not hasattr(self, "set_simbtn"): return
+        cur = next((x for x in getattr(self, "sims", []) if x["index"] == self.set_sim_pick), None)
+        self.set_simbtn.setText(("SIM: " + cur["label"].upper()) if cur else ("SIM " + str(self.set_sim_pick + 1) if self.set_sim_pick is not None else "PHONE DEFAULT"))
+        self.set_sim_note.setText("" if getattr(self, "sims", []) else "SIM names load once the phone is linked; the choice is still saved.")
+
+    def settings_cycle_sim(self):
+        opts = [None] + ([x["index"] for x in self.sims] if getattr(self, "sims", []) else [0, 1])
+        self.set_sim_pick = opts[(opts.index(self.set_sim_pick) + 1) % len(opts)] if self.set_sim_pick in opts else None; self.fill_sim_setting()
+
+    def settings_save(self):
+        b = self.set_lowb.text().strip()
+        if b and (not b.isdigit() or int(b) > 100): self.say("Battery threshold must be 0-100.", False); return
+        on = self.set_auto.isChecked()
+        if not core.DRYRUN and not core.autostart_set(on): self.say("Could not change the start-with-login entry.", False); on = core.autostart_is_on()
+        d = {"reject_texts": [e.text() for e in self.rt_edits], "default_sim": self.set_sim_pick, "notifications": self.set_notif.isChecked(), "low_battery": int(b) if b else 20, "autostart": on, "quick_replies": core.quick_merge([e.text() for e in self.qr_edits], self.settings["quick_replies"], len(self.qr_edits))}
+        self.settings = core.settings_save(d) if not core.DRYRUN else core.settings_clean(d)
+        if not core.DRYRUN: self.settings_show()
+        self.say("Settings saved." if not core.DRYRUN else "Settings (dry run: not written).", True)
+        want = self.settings["default_sim"]
+        if want is not None and getattr(self, "sims", []) and want in [x["index"] for x in self.sims]: self.sim_idx = want; self.push_sim(want)
+
+    # ---------- share to phone: drop files on the window / send clipboard ----------
+    def send_files(self, paths):
+        ok, m, n = core.share_files(paths); self.say(m, ok)
+        if ok and n and not core.DRYRUN: core.transfers_add(core.share_paths(paths), "file"); self.files_refresh()
+
+    def send_clip(self):
+        ct = QApplication.clipboard().text(); self.offload(lambda: K.run("clip", text=ct), self.say_r)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls(): e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        ps = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if ps: e.acceptProposedAction(); self.send_files(ps)
+        else: self.say("Only local files can be sent.", False)
+
+    def ring_timeout(self):
+        if self.ringing: self.do_find()       # auto-stop after 60 s so it never rings forever
+
+    # ---------- PHONE hub: compact device card + quick-action tiles + now playing ----------
+    def build_hub(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setSpacing(14); v.setContentsMargins(0, 0, 0, 0)
+        hero = Panel("DEVICE", CY); h = QHBoxLayout(); h.setSpacing(22); self.hub_ring = CoreBadge(160); h.addWidget(self.hub_ring); hero.setMinimumHeight(246)
+        mid = QVBoxLayout(); mid.setSpacing(4); self.hub_name = QLabel("iQOO 15R"); self.hub_name.setStyleSheet(f"color:#ecebff;font:700 26px 'Orbitron';letter-spacing:3px;")
+        self.hub_state = QLabel(""); self.hub_state.setStyleSheet("color:#b9b4ff;font:600 16px 'Rajdhani';"); self.hub_state.setWordWrap(True)
+        self.hub_chips = QHBoxLayout(); self.hub_chip_link = Chip("LINK ?"); self.hub_chip_path = Chip("PATH ?"); self.hub_chip_sig = Chip("SIGNAL ?"); self.hub_chips.addWidget(self.hub_chip_link); self.hub_chips.addWidget(self.hub_chip_path); self.hub_chips.addWidget(self.hub_chip_sig); self.hub_chips.addStretch(1)
+        mid.addStretch(1); mid.addWidget(self.hub_name); mid.addWidget(self.hub_state); mid.addStretch(1); h.addLayout(mid, 1)
+        np_ = QVBoxLayout(); np_.setSpacing(6); t = QLabel("NOW PLAYING"); t.setObjectName("day"); np_.addWidget(t); self.media = QLabel("Nothing playing"); self.media.setObjectName("dim"); self.media.setWordWrap(True); self.media.setFixedWidth(230); np_.addWidget(self.media)
+        r = QHBoxLayout()
+        for a, gl in (("Previous", "<<"), ("PlayPause", "PLAY/PAUSE"), ("Next", ">>")):
+            b = Btn(gl, "ghost", 34); b.setToolTip(a); b.clicked.connect(lambda _, a=a: self.do_media(a)); r.addWidget(b)
+        np_.addLayout(r)
+        self.media_route_btn = Btn("PHONE AUDIO: OFF", "ghost", 30)
+        self.media_route_btn.setToolTip("Play the phone's music/video through the laptop speakers instead of the phone")
+        self.media_route_btn.clicked.connect(self.do_media_route); np_.addWidget(self.media_route_btn)
+        np_.addStretch(1); h.addLayout(np_); hero.lay.addLayout(h); v.addWidget(hero)
+        # actions grouped by purpose (3 columns), each a list of rows: far easier to scan than ten identical tiles
+        def group(title, accent, rows):
+            pn = Panel(title, accent); pn.lay.setSpacing(0); pn.lay.setContentsMargins(6, 40, 6, 10)
+            for r_ in rows: pn.lay.addWidget(r_)
+            pn.lay.addStretch(1); return pn
+        def row(ic, title, sub, fn, tip=""):
+            b_ = ActionRow(ic, title, sub, "ghost", tip); b_.clicked.connect(fn); return b_
+        self.fb = row("find", "Find phone", "Ring it, click again to stop", self.do_find, "Ring the phone (press again to stop)")
+        self.scr_tile = row("mirror", "Phone screen", "View and control it", self.do_mirror, "Watch the phone screen in a window; you tap Start on the phone")
+        self.cam_tile = row("cam", "Phone camera", "Use it as a webcam", self.toggle_webcam, "Needs the virtual camera device")
+        self.cam_on = False
+        share = group("SHARE", GR, [self.scr_tile, self.cam_tile, row("photo", "Photos", "Browse recent pictures", lambda: self.go(9)), row("apps", "Phone storage", "Open it as a folder (~/Phone)", self.open_storage_folder)])
+        ctrl = group("CONTROL", CY, [row("lock", "Lock phone", "Like the power button", lambda: self.run_k("lock"), "Lock the phone"), self.fb, row("ping", "Ping", "Show a ping on the phone", self.do_ping), row("link", "Ringer", "Click to cycle normal, vibrate, silent", self.cycle_ringer)])
+        send = group("SEND", CY, [row("clip", "Clipboard", "Send what you copied", self.send_clip), row("send", "Files", "Pick files to send", self.files_pick),
+                                  row("text", "Type on phone", "Live keyboard into the phone", self.open_remote_kbd), row("globe", "Open link", "Open your copied link on the phone", self.open_on_phone)])
+        gl = QHBoxLayout(); gl.setSpacing(14); gl.addWidget(share, 1); gl.addWidget(ctrl, 1); gl.addWidget(send, 1); v.addLayout(gl)
+        self.hub_attn = Panel("NEEDS ATTENTION", AM); self.hub_attn_l = QLabel(""); self.hub_attn_l.setTextFormat(Qt.TextFormat.RichText); self.hub_attn_l.setWordWrap(True)
+        self.hub_attn_l.setStyleSheet("color:#ffd9a0;font:600 16px 'Rajdhani';"); self.hub_attn.lay.addWidget(self.hub_attn_l); self.hub_attn.setVisible(False); v.addWidget(self.hub_attn)
+        act = Panel("RECENT ACTIVITY", CY); self.hub_act = QLabel(""); self.hub_act.setObjectName("dim"); self.hub_act.setStyleSheet("color:#b9b4ff;font:500 15px 'Rajdhani';"); act.lay.addWidget(self.hub_act); v.addWidget(act); v.addStretch(1)
+        QTimer.singleShot(1500, self.hub_name_refresh)
+        return w
+
+    # ---------- (page 8 kept as a placeholder so page numbers stay stable) ----------
+    # ---------- PHOTOS: recent phone photos over the SFTP mount (thumbnails stay in memory only) ----------
+    def build_photos(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setSpacing(12); v.setContentsMargins(0, 0, 0, 0); self.ph_loaded = False; self.ph_items = []
+        top = QHBoxLayout(); self.ph_state = QLabel("Recent photos from the phone camera folder."); self.ph_state.setObjectName("dim"); top.addWidget(self.ph_state, 1)
+        for lab, kind, fn in (("REFRESH", "ghost", self.photos_load), ("OPEN", "go", self.photo_open), ("SAVE TO LAPTOP", "go", self.photo_save)):
+            b = Btn(lab, kind, 38); b.clicked.connect(fn); top.addWidget(b)
+        v.addLayout(top)
+        self.ph_list = QListWidget(); self.ph_list.setViewMode(QListWidget.ViewMode.IconMode); self.ph_list.setIconSize(QSize(150, 150)); self.ph_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.ph_list.setMovement(QListWidget.Movement.Static); self.ph_list.setSpacing(10); self.ph_list.setFrameShape(QFrame.Shape.NoFrame); self.ph_list.setWordWrap(True); self.ph_list.itemActivated.connect(lambda _: self.photo_open())
+        self.ph_list.setStyleSheet("QListWidget{background:transparent;color:#b9b4ff;} QListWidget::item:selected{background:rgba(143, 134, 255,60);border:1px solid #8f86ff;}")
+        v.addWidget(self.ph_list, 1); return w
+
+    def photos_load(self):
+        self.ph_state.setText("Mounting the phone and loading photos..."); self.ph_loaded = True
+        def run():
+            ok, r = XT.photos(); self.bridge.got.emit("photos", {"ok": ok, "r": r})
+            if ok:
+                from PyQt6.QtGui import QImage
+                from concurrent.futures import ThreadPoolExecutor
+                # The link moves ~0.3 MB/s, so whole photos are never downloaded for thumbnails: only the first 128 KB of each file (its EXIF
+                # thumbnail), six at a time, in child processes with a timeout so a stalled phone can never freeze this window.
+                def one(n, ph):
+                    th = XT.exif_thumbnail(XT.read_head(ph["path"]))
+                    img = QImage.fromData(th) if th else QImage()
+                    if not img.isNull():
+                        self.bridge.got.emit("thumb", {"i": n, "img": img.scaled(150, 150, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)})
+                with ThreadPoolExecutor(6) as ex:
+                    for n, ph in enumerate(r): ex.submit(one, n, ph)
+        threading.Thread(target=run, daemon=True).start()
+
+    def ph_cur(self):
+        it = self.ph_list.currentItem(); return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+    def photo_open(self):
+        p = self.ph_cur()
+        if p: subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else: self.say("Pick a photo first.", False)
+
+    def photo_save(self):
+        p = self.ph_cur()
+        if not p: self.say("Pick a photo first.", False); return
+        self.offload(lambda: K.run("photo_save", path=p), self.say_r)
+
+    def open_on_phone(self):
+        t = QApplication.clipboard().text().strip()
+        self.offload(lambda: K.run("open_url", url=t), lambda r: self.say_r((False, "Copy a web link first (it must start with http:// or https://).") if (not isinstance(r, Exception) and not r[0]) else r))
+
+    def update_statusbar(self):
+        """live sharing -> header chip + tray dot; things that need the user -> the NEEDS ATTENTION panel on the PHONE page"""
+        st = self.state
+        live = [n for n, k in (("CAMERA", "cam"), ("SCREEN", "scr")) if st[k]]
+        if hasattr(self, "chip_live"):
+            self.chip_live.setVisible(bool(live))
+            if live: self.chip_live.set(" + ".join(live) + " LIVE", "off")
+        issues = []
+        if st["link"] is False: issues.append("The phone is offline. Controls are unavailable until it reconnects.")
+        if st["dbg"]: issues.append("USB or wireless debugging is ON on the phone. Turn it off in Developer options when you are done.")
+        if st["batt"] is not None and st["batt"] <= 20 and not st["chg"]: issues.append("Phone battery is at %d%%." % st["batt"])
+        if hasattr(self, "hub_attn"):
+            self.hub_attn.setVisible(bool(issues)); self.hub_attn_l.setText("<br>".join("<span style='color:#ffb840'>&#9679;</span>&nbsp;" + i for i in issues))
+        self.live.setVisible(False)
+        t = getattr(self, "tray", None)
+        if t is not None:
+            t.setIcon(tray_icon(st["cam"] or st["scr"]))
+            t.setToolTip("Sentinel: " + ", ".join(x for x in ("camera live" if st["cam"] else "", "screen shared" if st["scr"] else "", "phone offline" if st["link"] is False else "") if x) if (st["cam"] or st["scr"] or st["link"] is False) else "Sentinel")
+
+    def open_storage_folder(self):
+        subprocess.Popen([os.path.join(os.path.dirname(os.path.realpath(__file__)), "sentinel-phone-files")], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def cycle_ringer(self):
+        nxt = {"normal": "vibrate", "vibrate": "silent", "silent": "normal"}
+        def work():
+            cl = core.sentinellink()
+            return nxt.get(cl.ringer(), "normal") if cl else None
+        def done(m):
+            if isinstance(m, Exception) or not m: return self.say("Ringer control needs Sentinel.", False)
+            self.run_k("ringer", mode=m)
+        self.offload(work, done, key="ringer")
+
+    def show_live(self, media):
+        """the phone camera / screen sharing state, always visible: red + LIVE on the rows, a header chip, the tray dot"""
+        self.cam_on = bool(media.get("camera")); scr = bool(media.get("screen"))
+        if getattr(self, "cam_tile", None) is not None:
+            self.cam_tile.set_state("Phone camera", "LIVE · click to stop" if self.cam_on else "Use it as a webcam", "end" if self.cam_on else "ghost")
+        if getattr(self, "scr_tile", None) is not None:
+            self.scr_tile.set_state("Phone screen", "LIVE · click to open the window" if scr else "View and control it", "end" if scr else "ghost")
+        self.state["cam"] = self.cam_on; self.state["scr"] = scr; self.update_statusbar()
+        if hasattr(self, "hub_ring") and hasattr(self.hub_ring, "set_state"): self.hub_ring.set_state(offline=self.state.get("link") is False, live=self.cam_on or scr)
+
+    def do_mirror(self):
+        self.offload(lambda: K.run("mirror"), self.say_r, key="mirror")
+
+    def toggle_webcam(self):
+        on = self.cam_on
+        def done(r):
+            if isinstance(r, Exception): return self.say_r(r)
+            ok, m = r
+            self.cam_on = (False if ok else True) if on else ok
+            self.say(m, ok)
+        self.offload((lambda: K.run("webcam_stop")) if on else (lambda: K.run("webcam_start", approved=True, facing="front")), done, key="webcam")
+
+    def run_k(self, name, **a):
+        self.offload(lambda: K.run(name, **a), self.say_r)
+
+    # ---------- DEVICES: what stock KDE Connect had (list, pair/unpair, add by IP, plugins) ----------
+    def build_secure(self):
+        import uphone_security as US
+        self.secure_page = US.SecurityPage(self, Panel, Btn, CY, GR, RD, AM); return self.secure_page
+
+    def build_devices(self):
+        w = QWidget(); l = QHBoxLayout(w); l.setSpacing(16); l.setContentsMargins(0, 0, 0, 0)
+        left = QVBoxLayout(); left.setSpacing(14)
+        dp = Panel("DEVICES", CY); self.dv_list = hud_list(); self.dv_list.setMaximumHeight(170); self.dv_list.currentItemChanged.connect(lambda *_: self.dev_pick()); dp.lay.addWidget(self.dv_list)
+        r = QHBoxLayout()
+        for lab, kind, fn in (("USE THIS", "go", self.dev_use), ("PAIR", "go", self.dev_pair), ("UNPAIR", "end", self.dev_unpair), ("REFRESH", "ghost", self.dev_refresh_btn)):
+            b = Btn(lab, kind, 38); b.clicked.connect(fn); r.addWidget(b)
+        dp.lay.addLayout(r); left.addWidget(dp)
+        ip = Panel("ADD DEVICE BY IP OR HOSTNAME", GR); h = QLabel("If a device is not found automatically (for example over Tailscale), add its address."); h.setObjectName("dim"); h.setWordWrap(True); ip.lay.addWidget(h)
+        self.ip_edit = QLineEdit(); self.ip_edit.setPlaceholderText("100.x.x.x or hostname"); self.ip_edit.returnPressed.connect(self.ip_add); ip.lay.addWidget(self.ip_edit)
+        ab = Btn("ADD", "go", 38); ab.clicked.connect(self.ip_add); ip.lay.addWidget(ab)
+        self.ip_list_w = hud_list(); self.ip_list_w.setMaximumHeight(110); ip.lay.addWidget(self.ip_list_w)
+        rb = Btn("REMOVE SELECTED", "ghost", 36); rb.clicked.connect(self.ip_remove); ip.lay.addWidget(rb); left.addWidget(ip); left.addStretch(1)
+        right = Panel("PLUGINS FOR SELECTED DEVICE", CY); sc = QScrollArea(); sc.setWidgetResizable(True); sc.setFrameShape(QFrame.Shape.NoFrame); self.pl_host = QWidget(); self.pl_lay = QVBoxLayout(self.pl_host); self.pl_lay.setSpacing(6); self.pl_lay.addStretch(1)
+        sc.setWidget(self.pl_host); right.lay.addWidget(sc, 1)
+        rcol = QVBoxLayout(); rcol.setSpacing(14); rcol.addWidget(right, 2)
+        cm = Panel("LAPTOP COMMANDS THE PHONE CAN RUN", GR); self.lc_list = hud_list(); self.lc_list.setMinimumHeight(150); cm.lay.addWidget(self.lc_list)
+        self.lc_name = QLineEdit(); self.lc_name.setPlaceholderText("Name shown on the phone"); self.lc_cmd = QLineEdit(); self.lc_cmd.setPlaceholderText("Command line, e.g. /home/you/.local/bin/script.sh")
+        cm.lay.addWidget(self.lc_name); cm.lay.addWidget(self.lc_cmd); r2 = QHBoxLayout(); a_ = Btn("ADD", "go", 36); a_.clicked.connect(self.lc_add); d_ = Btn("REMOVE SELECTED", "end", 36); d_.clicked.connect(self.lc_remove); r2.addWidget(a_); r2.addWidget(d_); cm.lay.addLayout(r2)
+        rcol.addWidget(cm, 3); l.addLayout(left, 5); l.addLayout(rcol, 5); self.dv_ids = {}; return w
+
+    def lc_refresh(self):
+        self.lc_list.clear()
+        for cid, v in DV.rc_load().items(): self.lc_list.addItem(mk_item(v["name"], v["command"][:70], "", 0, cid))
+        if not self.lc_list.count(): self.lc_list.addItem(mk_item("No commands", "Add one: the phone can then run it on this laptop."))
+
+    def lc_add(self):
+        nm, cm = self.lc_name.text(), self.lc_cmd.text()
+        def done(r):
+            self.say_r(r)
+            if not isinstance(r, Exception) and r[0]: self.lc_name.clear(); self.lc_cmd.clear(); self.lc_refresh()
+        self.offload(lambda: K.run("lcmd_add", approved=True, name=nm, command=cm), done)
+
+    def lc_remove(self):
+        it = self.lc_list.currentItem(); cid = it.data(Qt.ItemDataRole.UserRole) if it else None
+        if cid: self.run_k("lcmd_remove", approved=True, id=cid); self.lc_refresh()
+
+    PLUGIN_NAMES = {"battery": "Battery", "clipboard": "Clipboard sync", "connectivity_report": "Connectivity report", "contacts": "Contacts", "digitizer": "Drawing tablet", "findmyphone": "Find my phone", "findthisdevice": "Find this device",
+                    "mmtelephony": "Telephony (MMS)", "mousepad": "Remote input", "mpriscontrol": "Media control", "mprisremote": "Media remote", "notifications": "Notifications", "pausemusic": "Pause media on call", "ping": "Ping",
+                    "presenter": "Presentation remote", "remotecontrol": "Remote control", "remotekeyboard": "Remote keyboard", "runcommand": "Run commands", "screensaver_inhibit": "Inhibit screensaver", "sendnotifications": "Send notifications",
+                    "sftp": "Browse phone files", "share": "Share and receive", "shareinputdevices": "Share input devices", "shareinputdevicesremote": "Share input remote", "sms": "SMS", "systemvolume": "System volume", "telephony": "Telephony"}
+
+    def dev_refresh_btn(self):
+        self.offload(lambda: None if core.DRYRUN else core.sh(["kdeconnect-cli", "--refresh"], 8), lambda r: self.dev_refresh(), key="devrefresh")
+
+    def dev_refresh(self):
+        keep = self.dev_cur() if hasattr(self, "dv_list") else None
+        def done(r):
+            if isinstance(r, Exception): return
+            devs, ips = r
+            self.dv_list.blockSignals(True); self.dv_list.clear()
+            for d in devs: self.dv_list.addItem(mk_item(("● " if d["id"] == core.DEV else "") + d["name"], ("ACTIVE, " if d["id"] == core.DEV else "") + ("paired" if d["paired"] else "not paired") + ", " + ("online" if d["reachable"] else "offline") + ("" if d["id"] == core.PRIMARY_DEV else ", KDE Connect features"), "", 0, d["id"]))
+            if not self.dv_list.count(): self.dv_list.addItem(mk_item("No devices found", "Add one by IP below, or check that the phone app is open."))
+            for n in range(self.dv_list.count()):
+                if self.dv_list.item(n).data(Qt.ItemDataRole.UserRole) == keep: self.dv_list.setCurrentRow(n)
+            self.dv_list.blockSignals(False)
+            self.ip_list_w.clear()
+            for h in ips: self.ip_list_w.addItem(mk_item(h, "", "", 0, h))
+            if not self.ip_list_w.count(): self.ip_list_w.addItem(mk_item("No addresses added", ""))
+            for d in devs:
+                if d["id"] == core.DEV: self.hub_name.setText(d["name"])
+            self.dev_pick(); self.lc_refresh()
+        if not hasattr(self, "bridge"): return done((DV.devices(), DV.ip_list())) if core.DRYRUN else None
+        self.offload(lambda: (DV.devices(), DV.ip_list()), done, key="devlist")
+
+    def _rail_core(self, d):
+        """the Warden, small, as the app mark; falls back to the arc logo if the art is missing"""
+        try:
+            from warden_qt import WardenWidget, available
+            if not available(): return ArcLogo(d)
+            return WardenWidget(d, 0, 8)
+        except Exception: return ArcLogo(d)
+
+    def hub_name_refresh(self):
+        """show the ACTIVE device's real name on the PHONE page (multi-device)"""
+        def done(r):
+            if isinstance(r, Exception) or not r: return
+            n = next((d["name"] for d in r if d["id"] == core.DEV), None)
+            if n: self.hub_name.setText(n)
+        if core.DRYRUN: return
+        self.offload(lambda: DV.devices(), done, key="hubname")
+
+    def dev_use(self):
+        d = self.dev_cur()
+        if not d: return
+        if d == core.DEV: self.say("This device is already the active one."); return
+        try: core.set_device(d)
+        except ValueError: self.say("Bad device id."); return
+        if core.DRYRUN: self.say("dry run: switched"); return
+        self.say("Switching device..."); QTimer.singleShot(400, lambda: os.execv(sys.executable, [sys.executable] + sys.argv))
+
+    def dev_cur(self):
+        it = self.dv_list.currentItem(); return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+    def dev_pick(self):
+        while self.pl_lay.count() > 1:
+            it = self.pl_lay.takeAt(0); wd = it.widget()
+            if wd: wd.deleteLater()
+        d = self.dev_cur()
+        if not d: return
+        def work():
+            try: return DV.plugins(d)
+            except ValueError: return []
+        def done(pls):
+            if isinstance(pls, Exception) or self.dev_cur() != d: return
+            while self.pl_lay.count() > 1:
+                it = self.pl_lay.takeAt(0); wd = it.widget()
+                if wd: wd.deleteLater()
+            self.dev_plugins_fill(d, pls)
+        self.offload(work, done, key="plugins")
+
+    def dev_plugins_fill(self, d, pls):
+        for pid, on in pls:
+            cb = QCheckBox(self.PLUGIN_NAMES.get(pid.replace("kdeconnect_", ""), pid.replace("kdeconnect_", "").replace("_", " ").title())); cb.setChecked(on)
+            cb.clicked.connect(lambda chk, pid=pid, d=d: self.run_k("plugin_set", approved=True, device=d, plugin=pid, on=chk)); self.pl_lay.insertWidget(self.pl_lay.count() - 1, cb)
+
+    def dev_pair(self):
+        d = self.dev_cur()
+        if d: self.run_k("pair", approved=True, device=d); QTimer.singleShot(1500, self.dev_refresh)
+
+    def dev_unpair(self):
+        d = self.dev_cur()
+        if d: self.run_k("unpair", approved=True, device=d); QTimer.singleShot(1500, self.dev_refresh)
+
+    def ip_add(self):
+        h = self.ip_edit.text().strip()
+        def done(r):
+            self.say_r(r)
+            if not isinstance(r, Exception) and r[0]: self.ip_edit.clear(); QTimer.singleShot(2500, self.dev_refresh); self.dev_refresh()
+        self.offload(lambda: K.run("ip_add", approved=True, host=h), done)
+
+    def ip_remove(self):
+        it = self.ip_list_w.currentItem(); h = it.data(Qt.ItemDataRole.UserRole) if it else None
+        if h: self.run_k("ip_remove", approved=True, host=h); self.dev_refresh()
+
+    def open_remote_kbd(self):
+        if not hasattr(self, "_rkbd") or self._rkbd is None: self._rkbd = RemoteKbd(self)
+        self._rkbd.show(); self._rkbd.raise_(); self._rkbd.activateWindow(); self._rkbd.refresh()
+
+    def do_ping(self):
+        msg, ok = QInputDialog.getText(self, "Ping the phone", "Message to show on the phone (optional):", text="Ping from Sentinel") if not core.DRYRUN else ("", True)
+        if not ok: return
+        self.offload(lambda: K.run("ping", message=msg), self.say_r)
+
+    def do_media(self, a):
+        self.offload(lambda: K.run("media", action=a), lambda r: self.say_r(r) if (isinstance(r, Exception) or not r[0]) else None)
+
+    def do_media_route(self):
+        on = self.media_route_btn.text().endswith("ON")
+        def done(r):
+            if isinstance(r, Exception) or not r[0]: return self.say_r(r)
+            self.media_route_btn.setText("PHONE AUDIO: OFF" if on else "PHONE AUDIO: ON"); self.say(r[1], True)
+        self.offload(lambda: K.run("laptop_media_route", mode=("off" if on else "phone"), approved=True), done, key="media_route")
+
+    def set_batt(self, text):
+        m = re.search(r"(\d+)\s*%", text or ""); chg = bool(text) and ("charg" in text.lower() or "⚡" in text); self.batt.set(int(m.group(1)) if m else None, chg)
+        if m: self.state_toasts(self.watch.battery(int(m.group(1)), chg, self.settings["low_battery"]))
+        self.state["batt"] = int(m.group(1)) if m else None; self.state["chg"] = chg; self.update_statusbar()
+
+    def state_toasts(self, events):
+        """phone-state toasts (low battery / lost / regained / missed call); gated by the notifications setting, text carries no numbers"""
+        if not events or not self.settings["notifications"]: return
+        kind, text = events[-1]; heading = {"lowbatt": "LOW BATTERY", "lost": "PHONE OFFLINE", "regained": "PHONE LINKED", "missed": "MISSED CALL"}[kind]
+        if self.toast: self.toast.close()
+        self.toast = Toast("", text, None, heading); self.toast.show()
+
+    def refresh_header(self, up):
+        b = core.get_battery() if up else None
+        self.set_batt(core.battery_text(b) if up else "")
+        m = core.get_media() if up else None
+        self.media.setText(f'{"▶ " if m["playing"] else "❚❚ "}{m["artist"] + " – " if m["artist"] else ""}{m["title"]}'[:90] if m else "Nothing playing")
+        if hasattr(self, "hub_ring"):
+            self.hub_ring.set(b.get("charge") if b else None, bool(b and b.get("charging")))
+            st = {}
+            try:
+                import uphone_link as _L; st = _L.read_state(os.path.join(core.CACHE, "link_state.json"), max_age=30) or {}
+            except Exception: pass
+            path = st.get("path") or "unknown"; ms = st.get("ms")
+            self.hub_chip_link.set("LINKED" if up else "OFFLINE", "ok" if up else "off")
+            self.hub_chip_path.set((path.upper() + (f" {ms} MS" if ms else "")) if up else "NO PATH", ("ok" if path == "direct" else "warn") if up else "off")
+            cn = core.get_connectivity() if up else None
+            self.hub_chip_sig.set((cn["type"] or "NET") + " " + "▮" * cn["bars"] + "▯" * (4 - cn["bars"]) if cn else "NO SIGNAL INFO", ("ok" if cn["bars"] >= 3 else "warn") if cn else "off")
+            if up and path == "offline" and st.get("ul") is False:      # KDE Connect up (Wi-Fi) but the phone's Tailscale is off: the Sentinel link cannot work
+                self.hub_chip_path.set("TAILSCALE OFF", "warn")
+                self.hub_state.setText("Connected over Wi-Fi only. Tailscale is off on the phone, so calls, location and security controls are unavailable: open Tailscale on the phone.")
+            else: self.hub_state.setText(("Connected" + (" over Tailscale relay" if path == "relay" else " directly" if path == "direct" else "") + ((" · battery %d%%" % b["charge"] + (" charging" if b.get("charging") else "")) if b and b.get("charge") is not None else "")) if up else "Phone offline. Controls are unavailable until it reconnects.")
+            try:
+                import uphone_link as _L
+                def nice(k, a):
+                    if k == "link_down": return "Link lost"
+                    if k == "link_up": return "Link restored"
+                    if k == "path": return "Path changed to " + (a or "?")
+                    if k == "call": return "Call: " + (a or "").replace("->", " to ")
+                    return {"start": "Link monitor started"}.get(k, k.replace("_", " "))
+                evs = [e for e in _L.parse_events(open(os.path.join(core.CACHE, "link_events.log")).read()) if e[1] != "start"][-5:]
+                self.hub_act.setTextFormat(Qt.TextFormat.RichText); self.hub_act.setText("<br>".join(f"<span style='color:{'#ff4d5e' if 'lost' in nice(k, a) else '#4fe3b0' if 'restored' in nice(k, a) else '#8f86ff'}'>&#9679;</span>&nbsp;<span style='color:#8b88ad'>{time.strftime('%a %H:%M', time.localtime(t))}</span>&nbsp;&nbsp;{nice(k, a)}" for t, k, a in list(reversed(evs))[:4]) or "No link events yet.")
+            except Exception: self.hub_act.setText("No link events yet.")
+
+    # ---------- status / paint ----------
+    def say(self, t, ok=True):
+        """status line (bottom left). Messages fade after a few seconds so a stale 'Calling...' can never sit there"""
+        self.msg.setText(t); self.msg.setStyleSheet(f"color:{GR if ok else '#ff7a6a'};")
+        if not hasattr(self, "_say_timer"):
+            self._say_timer = QTimer(self); self._say_timer.setSingleShot(True); self._say_timer.timeout.connect(lambda: self.msg.setText(""))
+        self._say_timer.start(8000 if ok else 15000)
+
+    def refresh_status(self):
+        files_page = self.stack.currentIndex() == 4 and hasattr(self, "fstate")
+        def work():
+            up = core.reachable()
+            try:
+                import sentinellink_client as u; ul = u.load_config() is not None
+            except Exception: ul = False
+            live = tip = None
+            try:
+                import uphone_link; live = uphone_link.chip_for(uphone_link.read_state(os.path.join(core.CACHE, "link_state.json"))) if ul else None
+            except Exception: live = None
+            try:
+                import uphone_link as _ul; tip = _ul.history_tooltip(_ul.history_summary(_ul.parse_events(open(os.path.join(core.CACHE, "link_events.log")).read()), time.time()))
+            except Exception: pass
+            sec = None
+            try:
+                import sentinellink_client as u2; c2 = u2.Client.from_config()
+                if c2 and c2.supports("security"): sec = c2.security()
+            except Exception: sec = None
+            media = None
+            try:
+                import sentinellink_client as u3; c3 = u3.Client.from_config()
+                if c3 and c3.supports("camera"): media = c3.media()
+            except Exception: media = None
+            return up, ul, live, tip, (core.storage_state() if files_page else None), sec, media
+        def done(r):
+            if isinstance(r, Exception): return
+            up, ul, live, tip, st, sec, media = r
+            if media is not None: self.show_live(media)
+            self.state["link"] = bool(up); self.state["calls"] = bool(ul) and bool(live is None or live[1] == "ok"); self.state["dbg"] = bool(sec and (sec.get("adb_wifi") or sec.get("adb_usb")))
+            self.update_statusbar()
+            if sec and (sec.get("adb_wifi") or sec.get("adb_usb")) and not getattr(self, "_adb_warned", False):
+                self._adb_warned = True
+            elif sec and not (sec.get("adb_wifi") or sec.get("adb_usb")): self._adb_warned = False
+            self.chip_link.set("PHONE LINKED" if up else "PHONE OFFLINE", "ok" if up else "off")
+            if tip: self.chip_net.setToolTip(tip)
+            self.chip_net.set(*(live or (("CALLS: SENTINEL" if ul else "CALLS: PHONE DIALER"), "ok" if ul else "off")))
+            if up and not self.was_up: self.offload(core.request_threads); self.load_notifs(); self.load_sims()
+            self.refresh_header(up); self.was_up = up; self.state_toasts(self.watch.link(up))
+            if st is not None: self.files_apply(st)
+        self.offload(work, done, key="status")
+
+    def setup_tray(self):
+        """Sentinel tray icon with state (red dot while the camera/screen is live) and quick actions. Close hides to the tray (Quit really exits).
+        Disable with ULTRON_PHONE_NO_TRAY=1; the KDE Connect panel widget is separate and stays."""
+        self.quitting = False; self.tray = None; self.toast = None
+        if os.environ.get("ULTRON_PHONE_NO_TRAY") or not QSystemTrayIcon.isSystemTrayAvailable():
+            self.bg = os.path.isdir(os.path.expanduser("~/.local/share/plasma/plasmoids/org.kde.kdeconnect")); return
+        from PyQt6.QtWidgets import QMenu
+        self.tray = QSystemTrayIcon(tray_icon(False), self); self.tray.setToolTip("Sentinel")
+        m = QMenu(); m.addAction("Show dialer", self.show_window)
+        m.addSeparator()
+        m.addAction("Start / stop phone camera", self.toggle_webcam); m.addAction("View phone screen", self.do_mirror)
+        m.addAction("Lock phone", lambda: self.run_k("lock")); m.addAction("Find phone (ring)", self.do_find); m.addAction("Locate phone (GPS)", self.open_locate)
+        m.addSeparator(); m.addAction("Quit", self.quit_app)
+        self.tray_menu = m; self.tray.setContextMenu(m)
+        self.tray.activated.connect(lambda r: self.show_window() if r in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        self.tray.show()
+
+    def show_window(self):
+        self.showNormal(); self.raise_(); self.activateWindow()
+
+    def quit_app(self):
+        self.quitting = True; self.close()
+
+    def show_toast(self, tid, title, preview):
+        if self.toast: self.toast.close()
+        self.toast = Toast(title, preview, lambda: self.toast_reply(tid)); self.toast.show()
+
+    def toast_reply(self, tid):
+        self.show_window(); self.go(2)
+        for i in range(self.tlist.count()):
+            if self.tlist.item(i).data(Qt.ItemDataRole.UserRole) == tid: self.tlist.setCurrentRow(i); self.open_thread(self.tlist.item(i)); break
+        self.box.setFocus()
+
+    # ---- frameless window: own title strip, drag + edge resize
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if not hasattr(self, "winctl"): self.winctl = WinCtl(self); self.winctl.raise_()
+        self.winctl.move(self.width() - 104 - 28, 16); self.winctl.show(); self.winctl.raise_()
+
+    def _edges(self, pos):
+        m = 9; x, y, w, h = pos.x(), pos.y(), self.width(), self.height(); E = Qt.Edge; ed = E(0)
+        if x < m: ed |= E.LeftEdge
+        if x > w - m: ed |= E.RightEdge
+        if y < m: ed |= E.TopEdge
+        if y > h - m: ed |= E.BottomEdge
+        return ed
+
+    def mouseMoveEvent(self, e):
+        ed = self._edges(e.position()); E = Qt.Edge
+        if ed in (E.LeftEdge | E.TopEdge, E.RightEdge | E.BottomEdge): c = Qt.CursorShape.SizeFDiagCursor
+        elif ed in (E.RightEdge | E.TopEdge, E.LeftEdge | E.BottomEdge): c = Qt.CursorShape.SizeBDiagCursor
+        elif ed in (E.LeftEdge, E.RightEdge): c = Qt.CursorShape.SizeHorCursor
+        elif ed in (E.TopEdge, E.BottomEdge): c = Qt.CursorShape.SizeVerCursor
+        else: c = Qt.CursorShape.ArrowCursor
+        self.setCursor(c); super().mouseMoveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.windowHandle():
+            ed = self._edges(e.position())
+            if ed: self.windowHandle().startSystemResize(ed); return
+            if e.position().y() < 84: self.windowHandle().startSystemMove(); return
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.position().y() < 84: self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    def closeEvent(self, e):
+        if ((getattr(self, "tray", None) and self.tray.isVisible()) or getattr(self, "bg", False)) and not self.quitting:
+            e.ignore(); self.hide(); return
+        if getattr(self, "toast", None): self.toast.close()
+        if getattr(self, "tray", None): self.tray.hide()
+        self.mon.terminate(); self.mon.waitForFinished(800); super().closeEvent(e)
+
+    def paintEvent(self, e):
+        # the window chrome is static: render it once per size into a pixmap; animated children then only copy their own rect
+        dpr = self.devicePixelRatioF(); key = (self.width(), self.height(), dpr)
+        if getattr(self, "_bgkey", None) != key:
+            pm = QPixmap(int(self.width() * dpr), int(self.height() * dpr)); pm.setDevicePixelRatio(dpr); pm.fill(Qt.GlobalColor.transparent)
+            q = QPainter(pm); self._paint_chrome(q); q.end(); self._bgpix, self._bgkey = pm, key
+        p = QPainter(self); p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        r = e.rect(); p.drawPixmap(r, self._bgpix, QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr).toRect())
+
+    def _paint_chrome(self, p):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing); w, h, m, k = self.width(), self.height(), 10, 22
+        path = cham(QRectF(m, m, w - 2 * m, h - 2 * m), k)
+        g = QLinearGradient(0, 0, w, h); g.setColorAt(0, QColor(5, 4, 13)); g.setColorAt(0.6, QColor(7, 6, 18)); g.setColorAt(1, QColor(4, 4, 12)); p.fillPath(path, QBrush(g))
+        p.setClipPath(path); p.setPen(QPen(QColor(143, 134, 255, 9), 1))
+        for x in range(0, w, 44): p.drawLine(x, 0, x, h)
+        for y in range(0, h, 44): p.drawLine(0, y, w, y)
+        rg = QRadialGradient(QPointF(w * 0.82, h * 0.1), w * 0.5); rg.setColorAt(0, QColor(143, 134, 255, 26)); rg.setColorAt(1, QColor(143, 134, 255, 0)); p.fillRect(self.rect(), QBrush(rg))
+        p.setClipping(False); p.setPen(QPen(QColor(179, 168, 255, 190), 1.4)); p.drawPath(path)
+        p.setPen(QPen(QColor(GR), 3)); p.drawLine(m + k, m, m + k + 80, m); p.drawLine(m, m + k, m, m + k + 46); p.drawLine(w - m - k - 80, h - m, w - m - k, h - m)
+        p.setPen(QPen(QColor(143, 134, 255, 130), 1)); p.drawLine(m + 98, m + 40, m + 98, h - m - 40)        # rail divider
+
+
+# ------------------------------------------------------------------ freeze watchdog
+_WD = {}
+def start_watchdog():
+    """If the UI thread stops answering: after 6 s write every thread's stack to ~/.cache/sentinel-phone/freezes/ (so the cause can be
+    found), after 25 s start a fresh copy and kill this one (max 3 restarts / 10 min). Also dumps stacks on SIGUSR1 and on a crash."""
+    import faulthandler, signal
+    d = os.path.join(core.CACHE, "freezes"); os.makedirs(d, exist_ok=True)
+    for old in sorted(os.listdir(d))[:-20]:
+        try: os.remove(os.path.join(d, old))
+        except OSError: pass
+    try:
+        _WD["crash"] = open(os.path.join(d, "crash-last.txt"), "w"); faulthandler.enable(_WD["crash"]); faulthandler.register(signal.SIGUSR1, _WD["crash"], all_threads=True)
+    except Exception: pass
+    beat = [time.monotonic()]
+    t = QTimer(); t.timeout.connect(lambda: beat.__setitem__(0, time.monotonic())); t.start(250); _WD["t"] = t
+    script = os.path.realpath(sys.argv[0]); args = [a for a in sys.argv[1:]]
+    def dog():
+        dumped = False
+        while True:
+            time.sleep(1); stall = time.monotonic() - beat[0]
+            if stall <= 6: dumped = False; continue
+            if not dumped:
+                dumped = True
+                try:
+                    with open(os.path.join(d, time.strftime("freeze-%Y%m%d-%H%M%S.txt")), "w") as f:
+                        f.write("UI thread stalled %.0f s\n\n" % stall); faulthandler.dump_traceback(file=f, all_threads=True)
+                except Exception: pass
+            if stall > 25 and not os.environ.get("ULTRON_PHONE_NO_WATCHDOG"):
+                mk = os.path.join(d, "restarts"); now = time.time()
+                try: hist = [float(x) for x in open(mk).read().split() if now - float(x) < 600]
+                except Exception: hist = []
+                if len(hist) >= 3: continue
+                open(mk, "w").write(" ".join(map(str, hist + [now])))
+                try: subprocess.Popen(["sh", "-c", 'sleep 2; exec "$@"', "sh", sys.executable, script] + args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                finally: os.kill(os.getpid(), signal.SIGKILL)
+    threading.Thread(target=dog, daemon=True).start()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    if not any(a.startswith("--") for a in sys.argv[1:]): start_watchdog()
+    if os.environ.get("ULTRON_PHONE_TEST_FREEZE"): QTimer.singleShot(3000, lambda: time.sleep(float(os.environ["ULTRON_PHONE_TEST_FREEZE"])))   # test hook: stall the UI thread
+    for f in ("Orbitron.ttf", "Rajdhani-Medium.ttf"): QFontDatabase.addApplicationFont(FD + f)
+    if "--make-icons" in sys.argv:    # write hicolor-style Sentinel PNGs: --make-icons DIR  -> DIR/<n>x<n>/apps/sentinel-phone.png
+        i = sys.argv.index("--make-icons"); d = sys.argv[i + 1]
+        for n in ICON_SIZES:
+            os.makedirs(f"{d}/{n}x{n}/apps", exist_ok=True)
+            pm = hex_icon(n).pixmap(n, n); assert pm.save(f"{d}/{n}x{n}/apps/sentinel-phone.png"), n
+        print("icons written:", len(ICON_SIZES)); sys.exit(0)
+    PAGES = {"dial": 0, "dialer": 0, "people": 1, "contacts": 1, "texts": 2, "messages": 2, "chat": 2, "alerts": 3, "notifications": 3, "files": 4, "settings": 5, "phone": 6, "devices": 7, "secure": 8, "security": 8, "lock": 8, "apps": 6, "photos": 9}
+    page = None; tel = None
+    for a in sys.argv[1:]:       # ultronphone://dial  |  --page people
+        k = a.split("://", 1)[1].strip("/") if a.startswith("ultronphone://") else (sys.argv[sys.argv.index(a) + 1] if a == "--page" and sys.argv.index(a) + 1 < len(sys.argv) else "")
+        tu = core.parse_tel_url(a)
+        if tu: page = 0 if tu[0] == "dial" else 2; tel = tu; break
+        if k in PAGES: page = PAGES[k]; break
+        if k == "clip": page = -2; break
+    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+    if not any(f in sys.argv for f in ("--shot", "--demo", "--smoke", "--selftest")):
+        sock = QLocalSocket(); sock.connectToServer("sentinel-phone-ui")
+        if sock.waitForConnected(300):        # already running: just raise it on the right page
+            sock.write((str(page if page is not None else -1) + ("|" + tel[1] if tel and tel[0] == "dial" else "")).encode()); sock.flush(); sock.waitForBytesWritten(500); sys.exit(0)
+    app.setStyleSheet(QSS); w = Phone(); w.setWindowIcon(hex_icon(128)); w.show()
+    if page == -2: page = None; QTimer.singleShot(800, w.send_clip)
+    elif page is not None:
+        w.go(page)
+        if tel and tel[0] == "dial": w.num.setText(tel[1])
+    if not any(f in sys.argv for f in ("--shot", "--demo", "--smoke", "--selftest")):
+        QLocalServer.removeServer("sentinel-phone-ui"); srv = QLocalServer(); srv.listen("sentinel-phone-ui")
+        def _conn():
+            c = srv.nextPendingConnection()
+            def _rd():
+                raw = bytes(c.readAll()).decode().split("|", 1); num = raw[1] if len(raw) > 1 else None
+                try: i = int(raw[0] or -1)
+                except ValueError: i = -1
+                if i == -2: w.send_clip(); return          # ultronphone://clip: send the clipboard, window stays hidden
+                w.show_window()
+                if 0 <= i <= 9: w.go(i)
+                if i == 0 and num and re.fullmatch(r"\+?[0-9*#]{2,20}", num): w.num.setText(num)
+            c.readyRead.connect(_rd)
+        srv.newConnection.connect(_conn)
+    if "--demo" in sys.argv:       # synthetic threads/call for screenshots only (nothing is sent)
+        now = int(time.time() * 1000)
+        for tid, (addr, bodies) in enumerate((("+919876543210", ["Are we still on for tonight?", "Yes, 8pm works", "Bring the files"]), ("+911234567890", ["Your OTP is 482913"]), ("Mom", ["Call me when free", "Ok"]))):
+            for k, b in enumerate(bodies): w.on_signal("conversationUpdated", {"thread": tid + 1, "addresses": [addr], "uid": tid * 10 + k, "date": now - (len(bodies) - k) * 600000 - tid * 3600000, "type": 1 + (k % 2), "body": b, "read": 1 if (k != 0 or tid == 0) else 0, "attachments": []})
+        w.cpoll.stop()
+        if "--ring" in sys.argv: w.notifs = {1: {"id": 1, "app": "Phone", "title": "Incoming call", "text": "+919876543210", "reply_id": None, "dismissable": False}}; w.set_call("ringing")
+        else: w.set_call("active"); w.call_since = time.time() - 74
+        w.num.setText("+919876543210")
+    if "--smoke" in sys.argv: QTimer.singleShot(1500, w.quit_app)
+    if "--shot" in sys.argv:      # render the window itself (not the screen) to a PNG, optionally on a page: --shot out.png [page-index]
+        i = sys.argv.index("--shot"); out = sys.argv[i + 1]; tab = int(sys.argv[i + 2]) if len(sys.argv) > i + 2 else 0
+        def shot(): w.go(tab); w.tlist.setCurrentRow(0); w.clist.setCurrentRow(0); QTimer.singleShot(500, lambda: (w.grab().save(out), w.quit_app()))
+        QTimer.singleShot(2500, shot)
+    sys.exit(app.exec())

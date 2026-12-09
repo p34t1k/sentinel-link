@@ -1,0 +1,9 @@
+[Unit]
+Description=Sentinel phone link health + call-aware media ducking
+After=network-online.target
+[Service]
+ExecStart=%h/src/sentinel-phone/sentinel-linkd
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=default.target

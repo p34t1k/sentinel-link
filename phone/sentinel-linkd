@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""sentinel-linkd: phone link health + call-aware media ducking. Probes every 5 s (Sentinel /status, KDE Connect, tailscale path).
+Writes ~/.cache/sentinel-phone/link_state.json and appends transitions to link_events.log (no numbers/tokens)."""
+import json, os, re, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import threading
+import uphone_link as L, uphone_core as C, sentinellink_client as U, uphone_bus as B
+STATE = os.path.join(C.CACHE, "link_state.json"); LOG = os.path.join(C.CACHE, "link_events.log")
+def log(msg):
+    with open(LOG, "a") as f: f.write(time.strftime("%F %T ") + msg + "\n")
+    try:
+        if os.path.getsize(LOG) > 200000: os.replace(LOG, LOG + ".1")
+    except OSError: pass
+def probe(cl, ip):
+    s = {"ul": False, "kde": C.reachable(), "call": None, "path": "unknown", "ms": None}
+    if cl:
+        t = time.time()
+        try: s["call"] = cl.call_state(); s["ul"] = True; s["ms"] = round((time.time() - t) * 1000)
+        except U.SentinelLinkError: pass
+    try: s["path"] = L.classify_path(json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=4).stdout), ip)
+    except Exception: pass
+    return s
+def kde_monitor(bus, book, low):
+    """watch KDE Connect signals (texts, battery) and publish them as bus events. Runs in a thread; restarts itself."""
+    seen, last_batt = set(), [None]
+    while True:
+        try:
+            p = subprocess.Popen(["busctl", "--user", "monitor", "--json=short", "--match", "type='signal',interface='org.kde.kdeconnect.device.conversations'",
+                                  "--match", f"type='signal',interface='{C.BIF}'"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            for txt in p.stdout:
+                r = C.monitor_line_to_message(txt)
+                if r and r[0] in ("conversationCreated", "conversationUpdated") and r[1]:
+                    m = r[1]
+                    if m.get("type") == 1 and (time.time() * 1000 - int(m.get("date", 0))) < 120000 and m.get("uid") not in seen:
+                        seen.add(m.get("uid")); seen = set(list(seen)[-200:])
+                        addr = (m.get("addresses") or [""])[0]; body = m.get("body") or ""
+                        bus.emit("SmsReceived", {"thread": m.get("thread", 0), "sender": book.name(addr) or "unknown", "preview": C.display_body(m), "has_code": bool(C.find_otp(body))})
+                b = C.battery_monitor_line(txt)
+                if b and b.get("charge") is not None:
+                    pct, chg = int(b["charge"]), bool(b.get("charging"))
+                    if low and pct <= low and not chg and (last_batt[0] is None or last_batt[0] > low): bus.emit("BatteryLow", {"pct": pct, "charging": chg})
+                    if pct >= 100 and chg and last_batt[0] != 100:
+                        bus.emit("BatteryFull", {"pct": pct, "charging": chg})
+                        if not os.path.exists(os.path.join(C.CONF, "no-announce")): subprocess.Popen(["notify-send", "-a", "Sentinel", "-i", "sentinel", "Phone fully charged", "You can unplug it."], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    last_batt[0] = pct
+        except Exception as e: log("monitor error " + type(e).__name__)
+        time.sleep(5)
+
+def main():
+    bus = B.Bus(); bus.serve(); media_last = [None]
+    try: low = int(__import__("json").load(open(os.path.join(C.CONF, "settings.json"))).get("low_battery", 20))
+    except Exception: low = 20
+    threading.Thread(target=kde_monitor, args=(bus, C.Book(), low), daemon=True).start()
+    m, d = L.LinkMachine(), None
+    d = L.Ducker(L.mpris_playing, lambda p: L.mpris_do(p, "Pause"), lambda p: L.mpris_do(p, "Play"))
+    th, last_heal, down_at, loc_at = L.Throttle(60), [0], [None], [0]
+    def on_call(arg):
+        if arg.endswith("->ringing") and not os.path.exists(os.path.join(C.CONF, "no-announce")):
+            try:
+                if L.unknown_caller(C.active_notifications(), C.Book().name):
+                    subprocess.Popen([os.path.expanduser("~/.local/bin/sentinel-say.sh"), "Unknown caller."], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception: pass
+    log("start")
+    while True:
+        cfg = U.load_config(); cl = U.Client(cfg["host"], cfg["port"], cfg["token"], timeout=3, tls=cfg["tls"], dev=cfg["device"]) if cfg else None
+        s = probe(cl, cfg["host"] if cfg else "")
+        for kind, arg in m.feed(s):
+            log(kind + (" " + arg if arg else ""))
+            if kind == "call":
+                d.on_call(*arg.split("->")); on_call(arg); to = arg.split("->")[-1]
+                if to == "ringing":
+                    try:
+                        ns = C.active_notifications(); bk = C.Book(); known = L.unknown_caller(ns, bk.name) is False; nm = ""
+                        for n in reversed(ns):
+                            mm = re.search(r"\+?\d[\d ()\-.]{5,}\d", f'{n.get("title", "")} {n.get("text", "")}')
+                            if mm and re.search(r"incoming|ringing|calling", f'{n.get("title", "")} {n.get("text", "")}', re.I): nm = bk.name(mm.group(0)) or ""; break
+                    except Exception: known, nm = False, ""
+                    bus.emit("CallRinging", {"known": known, "name": nm})
+                elif to in ("offhook", "active"): bus.emit("CallActive")
+                elif to == "idle": bus.emit("CallEnded")
+            if kind in ("link_up", "link_down"): bus.emit("LinkChanged", {"state": "up" if kind == "link_up" else "down", "path": s.get("path", "unknown")})
+            msg = L.event_message(kind, arg)
+            if msg and th.ok(kind): subprocess.Popen(["notify-send", "-a", "Sentinel", "-i", "sentinel", msg[0], msg[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if kind == "link_up" and cl:
+                import uphone_locate as UL
+                nt = lambda t, b: subprocess.Popen(["notify-send", "-u", "critical", "-a", "Sentinel", "-i", "sentinel", t, b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                threading.Thread(target=UL.on_link_up, args=(cl, nt), daemon=True).start(); loc_at[0] = time.time()
+            if kind == "link_down": last_heal[0] = 0; down_at[0] = time.time()
+            if kind == "link_up":
+                g = L.greeting(time.time() - down_at[0] if down_at[0] else None, time.localtime().tm_hour); down_at[0] = None
+                if g and th.ok("greet", None) and not os.path.exists(os.path.join(C.CONF, "no-announce")) and not os.path.exists(os.path.expanduser("~/.local/share/sentinel/state/LOCKED-OFF")):
+                    subprocess.Popen([os.path.expanduser("~/.local/bin/sentinel-say.sh"), g], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if m.up is False and time.time() - last_heal[0] > 30:      # self-heal: nudge KDE Connect to rediscover the phone
+            last_heal[0] = time.time(); subprocess.Popen(["kdeconnect-cli", "--refresh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if m.up and cl and time.time() - loc_at[0] > 600:        # keep the phone's copy of the laptop's position fresh (and, in Lost mode, keep the trail)
+            loc_at[0] = time.time()
+            import uphone_locate as UL
+            threading.Thread(target=UL.on_link_up, args=(cl, lambda t, b: subprocess.Popen(["notify-send", "-a", "Sentinel", t, b])), daemon=True).start()
+        if m.up:
+            try:
+                md = C.get_media(); key = (md["title"], md["playing"]) if md else None
+                if key != media_last[0]:
+                    media_last[0] = key
+                    if md: bus.emit("MediaChanged", md)
+            except Exception: pass
+        bus.state = {"up": m.up, "path": s.get("path"), "call": s.get("call"), "ms": s.get("ms")}
+        L.write_state(STATE, dict(s, up=m.up, t=int(time.time())))
+        time.sleep(5)
+if __name__ == "__main__": main()

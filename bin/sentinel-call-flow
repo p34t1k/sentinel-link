@@ -1,0 +1,38 @@
+#!/usr/bin/python3
+"""sentinel-call-flow DESC [NUMBER]: what happens when the phone rings.
+Shows the call popup (take on laptop / leave / reject / reject + quick text), then acts on the button:
+  take -> call-to-laptop take + answer;  reject -> SentinelLink hangup;  quick text -> hangup + SMS to the caller (only when the number is known).
+Quick texts come from the dialer's saved reject messages."""
+import json, os, re, subprocess, sys
+sys.path.insert(0, os.path.expanduser("~/src/sentinel-phone"))
+HOME = os.path.expanduser("~"); C2L = HOME + "/.local/bin/call-to-laptop"
+desc = sys.argv[1] if len(sys.argv) > 1 else "Incoming call"
+raw = sys.argv[2] if len(sys.argv) > 2 else ""        # the original notification text (the label may be just a contact name)
+number = ""
+for t in (raw, desc):
+    m = re.search(r"\+?\d[\d ()\-.]{5,}\d", t or "")
+    if m: number = re.sub(r"[^\d+]", "", m.group(0)); break
+texts = []
+try:
+    import uphone_core as core; texts = [t for t in core.settings_load().get("reject_texts", []) if t][:3]
+except Exception: pass
+subprocess.Popen([HOME + "/.local/bin/call-trace", "begin"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if not os.path.exists(HOME + "/.local/share/sentinel/state/LOCKED-OFF"):
+    subprocess.Popen([HOME + "/.local/bin/sentinel-say.sh", "Incoming call. Shall I take it?"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+quick = "|".join(texts) if (texts and number) else "-"      # "-" = reject button only (no number to text)
+rc = subprocess.run([HOME + "/.local/bin/sentinel-call-ui", "--desc", desc, "--timeout", "25", "--quick", quick]).returncode
+def client():
+    import sentinellink_client as u; return u.Client.from_config()
+if rc == 0:
+    subprocess.run([C2L, "take"])
+    subprocess.run([C2L, "answer"])
+elif rc in (10, 11, 12, 13):
+    try: client().hangup()
+    except Exception as e: subprocess.run(["notify-send", "-a", "SentinelLink", "Could not reject the call", str(e)[:80]])
+    if rc > 10:
+        try:
+            import uphone_core as core
+            r, o = core.send_new(number, texts[rc - 11])
+            subprocess.run(["notify-send", "-a", "SentinelLink", "Call rejected", "Text sent." if r == 0 else "Text failed: " + str(o)[:60]])
+        except Exception as e: subprocess.run(["notify-send", "-a", "SentinelLink", "Call rejected", "Text failed: " + str(e)[:60]])
+    else: subprocess.run(["notify-send", "-a", "SentinelLink", "Call rejected"])
